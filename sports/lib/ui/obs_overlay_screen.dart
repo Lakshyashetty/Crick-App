@@ -7,6 +7,7 @@ import '../state/app_state.dart';
 import 'obs_shared.dart';
 import 'theme.dart';
 import 'ticker_editor.dart';
+import 'video_link_screen.dart';
 import 'widgets.dart';
 
 class ObsOverlayScreen extends StatefulWidget {
@@ -141,7 +142,8 @@ class _ObsOverlayScreenState extends State<ObsOverlayScreen> {
           content: Text(
             ok
                 ? '$teamName intro sent to OBS'
-                : 'Could not reach the overlay. Try again.',
+                : ApiClient.refusal ??
+                      'Could not reach the overlay. Try again.',
           ),
           duration: const Duration(milliseconds: 1800),
         ),
@@ -159,7 +161,9 @@ class _ObsOverlayScreenState extends State<ObsOverlayScreen> {
       ..showSnackBar(
         SnackBar(
           content: Text(
-            ok ? 'Team intro hidden' : 'Could not clear the intro.',
+            ok
+                ? 'Team intro hidden'
+                : ApiClient.refusal ?? 'Could not clear the intro.',
           ),
           duration: const Duration(milliseconds: 1400),
         ),
@@ -174,7 +178,9 @@ class _ObsOverlayScreenState extends State<ObsOverlayScreen> {
       ..showSnackBar(
         SnackBar(
           content: Text(
-            ok ? 'Overlay hidden from stream' : 'Could not hide the overlay.',
+            ok
+                ? 'Overlay hidden from stream'
+                : ApiClient.refusal ?? 'Could not hide the overlay.',
           ),
           duration: const Duration(milliseconds: 1400),
         ),
@@ -218,7 +224,8 @@ class _ObsOverlayScreenState extends State<ObsOverlayScreen> {
                 ? holdApplied
                       ? '$name held on OBS'
                       : '$name sent to OBS'
-                : 'Could not reach the overlay. Try again.',
+                : ApiClient.refusal ??
+                      'Could not reach the overlay. Try again.',
           ),
           duration: const Duration(milliseconds: 1500),
         ),
@@ -235,7 +242,11 @@ class _ObsOverlayScreenState extends State<ObsOverlayScreen> {
       ..clearSnackBars()
       ..showSnackBar(
         SnackBar(
-          content: Text(ok ? '$name hidden' : 'Could not hide the overlay.'),
+          content: Text(
+            ok
+                ? '$name hidden'
+                : ApiClient.refusal ?? 'Could not hide the overlay.',
+          ),
           duration: const Duration(milliseconds: 1400),
         ),
       );
@@ -273,6 +284,20 @@ class _ObsOverlayScreenState extends State<ObsOverlayScreen> {
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
         children: [
           _matchHeader(),
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => VideoLinkScreen(
+                  matchId: widget.match.matchId,
+                  title:
+                      '${widget.match.teamAName} vs ${widget.match.teamBName}',
+                ),
+              ),
+            ),
+            icon: const Icon(Icons.smart_display_rounded, size: 20),
+            label: const Text('Link YouTube live'),
+          ),
           if (_themeMissing) ...[
             const SizedBox(height: 12),
             Container(
@@ -925,8 +950,11 @@ class _ObsOverlayScreenState extends State<ObsOverlayScreen> {
     if (!ok) {
       setState(() => _savingTicker = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Could not save the ticker. Check the connection.'),
+        SnackBar(
+          content: Text(
+            ApiClient.refusal ??
+                'Could not save the ticker. Check the connection.',
+          ),
         ),
       );
       return;

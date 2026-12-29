@@ -8,17 +8,30 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
+import '../data/friendly_error.dart';
 import '../data/api.dart';
 import '../data/api_client.dart';
 import '../data/repository.dart';
 import '../state/app_state.dart';
+import 'event_burst.dart';
 import 'theme.dart';
 import 'ticker_editor.dart';
 import 'widgets.dart';
 
 /// Step one of the phone broadcast: choose which match the camera is for.
 class PhoneMatchPickerScreen extends StatefulWidget {
-  const PhoneMatchPickerScreen({super.key});
+  const PhoneMatchPickerScreen({
+    super.key,
+    this.title = 'Record a match video',
+    this.hint = 'Select the match you are recording',
+    this.pageFor,
+  });
+
+  final String title;
+  final String hint;
+
+  /// What opens for a match; the phone camera when null.
+  final Widget Function(RemoteMatchOption match)? pageFor;
 
   @override
   State<PhoneMatchPickerScreen> createState() => _PhoneMatchPickerScreenState();
@@ -94,7 +107,7 @@ class _PhoneMatchPickerScreenState extends State<PhoneMatchPickerScreen> {
     final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Go live with phone'),
+        title: Text(widget.title),
         actions: [
           IconButton(
             tooltip: 'Refresh',
@@ -110,8 +123,7 @@ class _PhoneMatchPickerScreenState extends State<PhoneMatchPickerScreen> {
               icon: Icons.sports_cricket_outlined,
               title: 'No matches found',
               body:
-                  'Start a match first, then come back and pick it for the '
-                  'phone camera.',
+                  'Start a match first, then come back and pick it here.',
               action: TextButton(
                 onPressed: _load,
                 child: const Text('Refresh'),
@@ -121,7 +133,7 @@ class _PhoneMatchPickerScreenState extends State<PhoneMatchPickerScreen> {
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
               children: [
                 Text(
-                  'Select the match you are recording',
+                  widget.hint,
                   style: TextStyle(
                     fontSize: 12,
                     color: scheme.onSurfaceVariant,
@@ -136,7 +148,9 @@ class _PhoneMatchPickerScreenState extends State<PhoneMatchPickerScreen> {
                       onTap: () {
                         Navigator.of(context).push(
                           MaterialPageRoute(
-                            builder: (_) => PhoneLiveScreen(match: match),
+                            builder: (_) =>
+                                widget.pageFor?.call(match) ??
+                                PhoneLiveScreen(match: match),
                           ),
                         );
                       },
@@ -237,6 +251,8 @@ class _PhoneLiveScreenState extends State<PhoneLiveScreen> {
   Timer? _scorePoll;
 
   RemoteLive? _live;
+  final BallWatcher _balls = BallWatcher();
+  BurstEvent? _burst;
   String _customTicker = '';
   List<RemoteTicker> _tickerLines = [];
   List<RemoteOverlayPackage> _packages = [];
@@ -276,7 +292,7 @@ class _PhoneLiveScreenState extends State<PhoneLiveScreen> {
       if (mounted) _syncOverlayWeb();
     });
     _scorePoll = Timer.periodic(
-      const Duration(seconds: 3),
+      const Duration(seconds: 2),
       (_) => _loadScore(),
     );
   }
@@ -324,7 +340,8 @@ class _PhoneLiveScreenState extends State<PhoneLiveScreen> {
       }
       if (!mounted) return;
       setState(() {
-        _cameraError = err.toString().replaceFirst('Exception: ', '');
+        _cameraError =
+            'The camera could not be opened. Allow camera and microphone access, then try again.';
       });
     }
   }
@@ -347,21 +364,48 @@ class _PhoneLiveScreenState extends State<PhoneLiveScreen> {
     if (mounted) setState(() => _busy = false);
   }
 
+  bool _loadingScore = false;
+
   Future<void> _loadScore() async {
+    if (_loadingScore) return;
+    _loadingScore = true;
     try {
-      final live = await ApiClient().live();
-      if (!mounted) return;
-      RemoteLive? found;
-      for (final item in live) {
-        if (item.matchId == widget.match.matchId) {
-          found = item;
-          break;
+      // This one match is answered from the score the server just sent out.
+      var found = await ApiClient().liveMatch(widget.match.matchId);
+      if (found == null) {
+        final live = await ApiClient().live();
+        for (final item in live) {
+          if (item.matchId == widget.match.matchId) {
+            found = item;
+            break;
+          }
         }
       }
-      if (found != null || _live != null) {
-        setState(() => _live = found ?? _live);
+      if (!mounted) return;
+      if (found != null) {
+        final step = _balls.next(found);
+        setState(() {
+          _live = found;
+          if (step.stop) _burst = null;
+          if (step.show != null) _burst = step.show;
+        });
       }
-    } catch (_) {}
+    } catch (_) {
+      // The last score stays on screen.
+    } finally {
+      _loadingScore = false;
+    }
+  }
+
+  /// An imported package with its own graphic for this event shows it itself.
+  bool _packageShows(BurstKind kind) {
+    if (_overlayWeb == null || _overlayLoading) return false;
+    final key = switch (kind) {
+      BurstKind.four => 'event-four',
+      BurstKind.six => 'event-six',
+      BurstKind.wicket => 'event-wicket',
+    };
+    return _activePackage?.graphics.any((g) => g.key == key) ?? false;
   }
 
   String get _base {
@@ -808,7 +852,8 @@ class _PhoneLiveScreenState extends State<PhoneLiveScreen> {
     _toast(
       ok
           ? (text.isEmpty ? 'Ticker line cleared' : 'Ticker updated')
-          : 'Could not save the ticker. Check the connection.',
+          : ApiClient.refusal ??
+                'Could not save the ticker. Check the connection.',
     );
   }
 
@@ -943,7 +988,7 @@ class _PhoneLiveScreenState extends State<PhoneLiveScreen> {
     ScaffoldMessenger.of(context)
       ..clearSnackBars()
       ..showSnackBar(
-        SnackBar(content: Text(err.toString().replaceFirst('Exception: ', ''))),
+        SnackBar(content: Text(friendlyError(err))),
       );
   }
 
@@ -1083,6 +1128,16 @@ class _PhoneLiveScreenState extends State<PhoneLiveScreen> {
                 left: 16,
                 bottom: _customTicker.isEmpty ? 16 : 40,
                 child: _overlayCard(),
+              ),
+            // FOUR / SIX / OUT, recorded with the picture.
+            if (_showOverlay && _burst != null && !_packageShows(_burst!.kind))
+              Positioned.fill(
+                child: EventBurst(
+                  event: _burst,
+                  onDone: () {
+                    if (mounted) setState(() => _burst = null);
+                  },
+                ),
               ),
             // Controls
             if (_chrome)

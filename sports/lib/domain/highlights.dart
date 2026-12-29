@@ -44,9 +44,9 @@ class HighlightEngine {
     var hundredFlagged = <String>{};
 
     for (final e in events) {
+      // Numbered like the commentary: the second ball of a match is 0.2.
+      final over = '${legal ~/ 6}.${legal % 6 + 1}';
       if (e.isLegalDelivery) legal++;
-      final over =
-          '${(legal == 0 ? 1 : ((legal - 1) ~/ 6) + 1)}.${legal % 6 == 0 ? 6 : legal % 6}';
       final scored = e.extraType == ExtraType.penalty ? 0 : e.totalRuns;
       recentRuns.add(scored);
       if (recentRuns.length > 12) recentRuns.removeAt(0);

@@ -15,7 +15,10 @@ Future<void> showMvpBreakdownSheet(
     showDragHandle: true,
     isScrollControlled: true,
     builder: (sheetContext) =>
-        _MvpBreakdownSheet(player: player, subtitle: subtitle),
+        SafeArea(
+          top: false,
+          child: _MvpBreakdownSheet(player: player, subtitle: subtitle),
+        ),
   );
 }
 

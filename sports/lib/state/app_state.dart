@@ -4,8 +4,13 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../data/api_client.dart';
+import '../data/contact_player.dart';
+import '../data/match_api.dart';
 import '../data/repository.dart';
+import '../data/scoring_lock.dart';
 import '../data/session_store.dart';
+import '../data/team_access.dart';
 import '../data/v1_api.dart';
 
 enum AuthRole { scorer, obsOperator }
@@ -30,8 +35,9 @@ class AuthSession {
 /// Prevents open redirects from external links (see ONBOARDING.md).
 bool isAllowedPendingRoute(String? route) {
   if (route == null) return false;
-  return RegExp(r'^/(t/[A-Za-z0-9_-]{1,64}|p/[A-Za-z0-9_.-]{1,40}|invite/[A-Za-z0-9_-]{1,64}|m/[A-Za-z0-9_-]{1,64})$')
-      .hasMatch(route);
+  return RegExp(
+    r'^/(t/[A-Za-z0-9_-]{1,64}|p/[A-Za-z0-9_.-]{1,40}|invite/(?:(?:team|tournament)/)?[A-Za-z0-9_-]{1,128}|m/[A-Za-z0-9_-]{1,64})$',
+  ).hasMatch(route);
 }
 
 /// App-wide state: session (v1 OTP or legacy scorer/OBS), guest mode,
@@ -60,7 +66,20 @@ class AppState extends ChangeNotifier {
   bool get isPro => _pro;
   String get userName => _userName;
   String get userId => _session?.id ?? '';
-  String get phone => _phone;
+
+  /// The number verified by WhatsApp, or the one typed in on older accounts.
+  String get phone {
+    final verified = _v1User?.phoneE164.trim() ?? '';
+    return verified.isNotEmpty ? verified : _phone;
+  }
+
+  /// The player's real email; empty until they add one.
+  String get email {
+    final user = _v1User;
+    final value = (user != null ? user.email : (_session?.email ?? '')).trim();
+    return isPlaceholderEmail(value) || !value.contains('@') ? '' : value;
+  }
+
   int get followers => _followers;
   DateTime? get proUntil => _proUntil;
   AuthSession? get session => _session;
@@ -117,6 +136,13 @@ class AppState extends ChangeNotifier {
         // Corrupt stored session: fall back to legacy prefs below.
       }
     }
+    // An earlier version could lose the account while renewing the session,
+    // leaving a nameless "Player". The tokens still work, so ask the server.
+    final lostAccount =
+        (refresh ?? '').isNotEmpty &&
+        (access ?? '').isNotEmpty &&
+        (prefs.getString('auth_id') ?? '').isEmpty &&
+        prefs.getString('auth_role') == AuthRole.scorer.name;
 
     final role = prefs.getString('auth_role');
     final authId = prefs.getString('auth_id') ?? '';
@@ -144,7 +170,12 @@ class AppState extends ChangeNotifier {
     _userName =
         prefs.getString('userName') ??
         (_session?.role == AuthRole.scorer ? _session!.name : 'You');
+    if (lostAccount) {
+      _v1AccessToken = access!;
+      _v1RefreshToken = refresh!;
+    }
     notifyListeners();
+    if (lostAccount) unawaited(refreshV1Session());
   }
 
   void _applyV1User(V1User user, String access, String refresh) {
@@ -187,6 +218,7 @@ class AppState extends ChangeNotifier {
     _applyV1User(session.user, session.accessToken, session.refreshToken);
     await _persistV1Session();
     notifyListeners();
+    MatchApi(repository).pushWaiting();
   }
 
   /// Update the cached account after onboarding completes.
@@ -197,17 +229,55 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<bool>? _refreshing;
+
   /// Rotate the refresh token. Returns false when the session is no longer valid.
-  Future<bool> refreshV1Session() async {
+  /// Callers share one request: the server signs the user out if the same
+  /// refresh token is used twice.
+  Future<bool> refreshV1Session() =>
+      _refreshing ??= _refreshV1Session().whenComplete(
+        () => _refreshing = null,
+      );
+
+  /// The server said that this session is over; anything else is a passing
+  /// problem and no reason to sign in again.
+  bool _sessionOver = false;
+
+  /// A working access token to replace [stale], or null when the person has to
+  /// sign in again. Throws when the server could not answer right now.
+  Future<String?> renewAccessToken(String stale) async {
+    if (_v1AccessToken.isNotEmpty && _v1AccessToken != stale) {
+      return _v1AccessToken;
+    }
+    if (await refreshV1Session()) return _v1AccessToken;
+    if (_sessionOver || _v1RefreshToken.isEmpty) return null;
+    throw const ApiException(
+      'No connection. Please check your internet and try again.',
+    );
+  }
+
+  Future<bool> _refreshV1Session() async {
     if (_v1RefreshToken.isEmpty) return false;
+    _sessionOver = false;
     try {
       final api = _v1Api ?? V1Api();
       final next = await api.refresh(refreshToken: _v1RefreshToken);
-      _applyV1User(next.user, next.accessToken, next.refreshToken);
+      // The old token is spent now, so keep the new pair whatever happens next.
+      _v1AccessToken = next.accessToken;
+      _v1RefreshToken = next.refreshToken;
+      await _sessionStore.write('access_token', _v1AccessToken);
+      await _sessionStore.write('refresh_token', _v1RefreshToken);
+      // A server without the account in its reply must not blank it here.
+      final user = next.user.id.isNotEmpty
+          ? next.user
+          : (_v1User ?? await api.fetchMe(next.accessToken));
+      if (user.id.isEmpty) return false;
+      _applyV1User(user, next.accessToken, next.refreshToken);
       await _persistV1Session();
       notifyListeners();
       return true;
-    } catch (_) {
+    } catch (error) {
+      _sessionOver = error is V1ApiException && error.status == 401;
       return false;
     }
   }
@@ -271,11 +341,14 @@ class AppState extends ChangeNotifier {
     _v1AccessToken = '';
     _v1RefreshToken = '';
     _v1User = null;
+    ScoringLock.clear();
+    TeamAccess.clear();
     notifyListeners();
 
     await _sessionStore.delete('access_token');
     await _sessionStore.delete('refresh_token');
     await _sessionStore.delete('session_user');
+    await PlayerPhones.clear();
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('auth_role');
     await prefs.remove('auth_id');
@@ -306,10 +379,13 @@ class AppState extends ChangeNotifier {
     _pendingRoute = clean;
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
-    if (clean == null) {
+    // A listener may already have opened and consumed the route. Saving it
+    // again here would reopen the same link on the next launch.
+    final current = _pendingRoute;
+    if (current == null) {
       await prefs.remove('pending_route');
     } else {
-      await prefs.setString('pending_route', clean);
+      await prefs.setString('pending_route', current);
     }
   }
 

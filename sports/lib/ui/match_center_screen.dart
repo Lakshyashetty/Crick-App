@@ -4,12 +4,17 @@ import 'package:flutter/services.dart';
 import '../data/models.dart';
 import '../data/badge_api.dart';
 import '../data/match_notes_api.dart';
+import '../data/match_video.dart';
 import '../data/mvp_api.dart';
 import '../domain/scoring_engine.dart';
 import '../state/app_state.dart';
 import 'achievement_badge.dart';
+import 'delete_match.dart';
+import 'match_video_screen.dart';
 import 'mvp_breakdown_sheet.dart';
+import 'partnership_section.dart';
 import 'theme.dart';
+import 'video_link_screen.dart';
 import 'widgets.dart';
 
 class MatchCenterScreen extends StatefulWidget {
@@ -48,10 +53,13 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
   List<AwardedBadge> _badges = [];
   List<MatchNotesGroup> _noteGroups = [];
   bool _notesAi = false;
+  MatchVideo? _video;
+  bool _canLinkVideo = false;
   final Set<int> _collapsed = {};
   int _overInnings = 0;
   bool _oversNewestFirst = true;
   bool _loading = true;
+  bool _refreshing = false;
   bool _started = false;
 
   @override
@@ -62,9 +70,21 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
     _load();
   }
 
+  Future<void> _refresh() async {
+    setState(() => _refreshing = true);
+    await _load();
+    if (mounted) setState(() => _refreshing = false);
+  }
+
   Future<void> _load() async {
     final repo = AppScope.of(context).repository;
-    final match = await repo.getMatch(widget.matchId);
+    var found = await repo.getMatch(widget.matchId);
+    if (found?.status != MatchStatus.completed) {
+      // Somebody else may be scoring, so the copy on this phone can be old.
+      await repo.refresh();
+      found = await repo.getMatch(widget.matchId);
+    }
+    final match = found;
     if (match == null) {
       if (mounted) setState(() => _loading = false);
       return;
@@ -129,6 +149,31 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
       _notesAi = notes.ai;
       _loading = false;
     });
+    await _loadVideo();
+  }
+
+  Future<void> _loadVideo() async {
+    try {
+      final state = await const MatchVideoApi().load(widget.matchId);
+      if (!mounted) return;
+      setState(() {
+        _video = state.video;
+        _canLinkVideo = state.canManage;
+      });
+    } catch (_) {
+      // The match page works without a video.
+    }
+  }
+
+  String get _title => '${_teamA?.name ?? 'Team A'} vs ${_teamB?.name ?? 'Team B'}';
+
+  Future<void> _linkVideo() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => VideoLinkScreen(matchId: widget.matchId, title: _title),
+      ),
+    );
+    if (mounted) await _loadVideo();
   }
 
   String _name(String id) => _players[id]?.name ?? id;
@@ -152,14 +197,14 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
   Widget build(BuildContext context) {
     if (_loading) {
       return Scaffold(
-        appBar: AppBar(title: const Text('Individual match')),
+        appBar: AppBar(title: const Text('Match')),
         body: const Center(child: CircularProgressIndicator()),
       );
     }
     final match = _match;
     if (match == null) {
       return Scaffold(
-        appBar: AppBar(title: const Text('Individual match')),
+        appBar: AppBar(title: const Text('Match')),
         body: const EmptyState(
           icon: Icons.sports_cricket_outlined,
           title: 'Match not found',
@@ -175,16 +220,39 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
             match.tournament.isEmpty ? 'Individual match' : match.tournament,
           ),
           actions: [
+            if (_canLinkVideo)
+              IconButton(
+                tooltip: 'YouTube live',
+                onPressed: _linkVideo,
+                icon: const Icon(Icons.smart_display_outlined),
+              ),
+            if (match.status != MatchStatus.completed)
+              IconButton(
+                tooltip: 'Refresh',
+                onPressed: _refreshing ? null : _refresh,
+                icon: const Icon(Icons.refresh_rounded),
+              ),
             IconButton(
               tooltip: 'Share summary',
               onPressed: _share,
               icon: const Icon(Icons.ios_share_rounded),
             ),
-            IconButton(
-              tooltip: 'More',
-              onPressed: () {},
-              icon: const Icon(Icons.more_vert_rounded),
-            ),
+            if (_canLinkVideo)
+              PopupMenuButton<String>(
+                tooltip: 'More',
+                onSelected: (v) {
+                  if (v == 'delete') {
+                    confirmDeleteMatch(
+                      context,
+                      matchId: widget.matchId,
+                      title: _title,
+                    );
+                  }
+                },
+                itemBuilder: (_) => const [
+                  PopupMenuItem(value: 'delete', child: Text('Delete match')),
+                ],
+              ),
           ],
           bottom: const TabBar(
             isScrollable: true,
@@ -200,16 +268,58 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
             ],
           ),
         ),
-        body: TabBarView(
+        body: Column(
           children: [
-            _infoTab(context, match),
-            _summaryTab(context, match),
-            _scorecardTab(context),
-            _insightsTab(context),
-            _oversTab(context),
-            _squadsTab(context),
-            _mvpTab(context),
+            if (_video case final video?) _videoCard(context, video),
+            Expanded(
+              child: TabBarView(
+                children: [
+                  _infoTab(context, match),
+                  _summaryTab(context, match),
+                  _scorecardTab(context),
+                  _insightsTab(context),
+                  _oversTab(context),
+                  _squadsTab(context),
+                  _mvpTab(context),
+                ],
+              ),
+            ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _videoCard(BuildContext context, MatchVideo video) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+      child: Material(
+        color: scheme.surfaceContainer,
+        borderRadius: BorderRadius.circular(14),
+        clipBehavior: Clip.antiAlias,
+        child: ListTile(
+          onTap: () => openMatchVideo(context, video),
+          leading: const Icon(
+            Icons.play_circle_fill_rounded,
+            color: AppColors.red,
+            size: 34,
+          ),
+          title: Text(
+            video.isLive
+                ? 'Watch live'
+                : video.isEnded
+                ? 'Watch the recording'
+                : 'Live video starts soon',
+            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+          ),
+          subtitle: Text(
+            video.isEnded ? 'With the score' : 'With the live score',
+            style: const TextStyle(fontSize: 11.5),
+          ),
+          trailing: video.isLive
+              ? const Pill(text: 'LIVE', color: AppColors.red, dot: true)
+              : const Icon(Icons.chevron_right_rounded),
         ),
       ),
     );
@@ -647,7 +757,7 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
 
   Widget _mvpCard(BuildContext context, MvpPlayer player, int index) {
     final scheme = Theme.of(context).colorScheme;
-    final potm = player.playerId == _mvp.playerOfMatch?.playerId;
+    final potm = player.playerId == _playerOfMatch?.playerId;
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Material(
@@ -844,7 +954,7 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
         if (_innings.isEmpty)
           Text('No play yet', style: TextStyle(color: scheme.onSurfaceVariant)),
         const SizedBox(height: 6),
-        const SectionHeader(title: 'Heroes of the match'),
+        SectionHeader(title: _finished ? 'Heroes of the match' : 'Best so far'),
         _heroes(context),
         if (_starPerformers.isNotEmpty) ...[
           const SizedBox(height: 16),
@@ -907,9 +1017,9 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
     final scheme = Theme.of(context).colorScheme;
     final live = _match?.status == MatchStatus.live;
     final statusText = live
-        ? 'In review'
+        ? (isLast ? 'Live' : '')
         : (isLast && _innings.length > 1 ? 'Result' : '');
-    final statusColor = live ? AppColors.amber : AppColors.green;
+    final statusColor = live ? AppColors.red : AppColors.green;
     return Padding(
       padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
       child: Column(
@@ -1058,10 +1168,21 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
     );
   }
 
+  bool get _finished => _match?.status == MatchStatus.completed;
+
+  /// Awards are given once the match is over.
+  MvpPlayer? get _playerOfMatch => _finished ? _mvp.playerOfMatch : null;
+
   List<MvpPlayer> get _starPerformers {
-    final potm = _mvp.playerOfMatch?.playerId;
+    final shown = {_playerOfMatch?.playerId};
+    if (!_finished && _mvp.players.isNotEmpty) {
+      // Already on the cards for best batter and best bowler.
+      shown
+        ..add(_mvp.players.reduce((a, b) => b.batting > a.batting ? b : a).playerId)
+        ..add(_mvp.players.reduce((a, b) => b.bowling > a.bowling ? b : a).playerId);
+    }
     return _mvp.players
-        .where((player) => player.playerId != potm && player.total > 0)
+        .where((player) => !shown.contains(player.playerId) && player.total > 0)
         .take(4)
         .toList();
   }
@@ -1069,8 +1190,8 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
   Widget _heroes(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     if (_mvp.players.isNotEmpty) {
-      final potm = _mvp.playerOfMatch;
-      final fighter = _mvp.fighterOfMatch;
+      final potm = _playerOfMatch;
+      final fighter = _finished ? _mvp.fighterOfMatch : null;
       final batting = [..._mvp.players]
         ..sort((a, b) => b.batting.compareTo(a.batting));
       final bowling = [..._mvp.players]
@@ -1190,7 +1311,7 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
               label: 'Top batter',
               name: _name(bestBat.playerId),
               detail:
-                  '${bestBat.runs} (${bestBat.balls}) Ã‚Â· ${batView?.team?.shortName ?? ''}',
+                  '${bestBat.runs} (${bestBat.balls}) · ${batView?.team?.shortName ?? ''}',
               color: AppColors.red,
             ),
           ),
@@ -1202,7 +1323,7 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
               label: 'Top bowler',
               name: _name(bestBowl.playerId),
               detail:
-                  '${bestBowl.wickets}/${bestBowl.runs} Ã‚Â· ${bestBowl.oversText} ov',
+                  '${bestBowl.wickets}/${bestBowl.runs} · ${bestBowl.oversText} ov',
               color: AppColors.teal,
             ),
           ),
@@ -1224,7 +1345,7 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
         bowl = '${w.oversText}-${w.runs}-${w.wickets}';
       }
     }
-    return [if (bat != null) bat, if (bowl != null) bowl].join(' Ã‚Â· ');
+    return [if (bat != null) bat, if (bowl != null) bowl].join(' · ');
   }
 
   Widget _scorecardTab(BuildContext context) {
@@ -1259,7 +1380,7 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
       flex: flex,
       child: Text(
         text,
-        textAlign: flex == 1 ? TextAlign.right : TextAlign.left,
+        textAlign: flex <= 2 ? TextAlign.right : TextAlign.left,
         style: TextStyle(
           fontSize: 9,
           fontWeight: FontWeight.w700,
@@ -1272,7 +1393,7 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
       flex: flex,
       child: Text(
         text,
-        textAlign: flex == 1 ? TextAlign.right : TextAlign.left,
+        textAlign: flex <= 2 ? TextAlign.right : TextAlign.left,
         maxLines: 1,
         style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600),
       ),
@@ -1387,7 +1508,7 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
                           valueCell('${batter.fours}'),
                           valueCell('${batter.sixes}'),
                           valueCell(batter.strikeRate.toStringAsFixed(0)),
-                          valueCell('Ã¢â‚¬â€'),
+                          valueCell('—'),
                         ],
                       ),
                     ),
@@ -1461,8 +1582,7 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
                         headerCell('M'),
                         headerCell('R'),
                         headerCell('W'),
-                        headerCell('Eco'),
-                        headerCell(''),
+                        headerCell('Eco', flex: 2),
                       ],
                     ),
                     const SizedBox(height: 6),
@@ -1486,8 +1606,7 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
                             valueCell('${bowler.maidens}'),
                             valueCell('${bowler.runs}'),
                             valueCell('${bowler.wickets}'),
-                            valueCell(bowler.economy.toStringAsFixed(2)),
-                            valueCell(bowler.oversText),
+                            valueCell(bowler.economy.toStringAsFixed(2), flex: 2),
                           ],
                         ),
                       ),
@@ -1523,7 +1642,7 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  '${view.team?.name ?? 'Team'} Ã‚Â· ${view.state.runs}/${view.state.wickets}',
+                  '${view.team?.name ?? 'Team'} · ${view.state.runs}/${view.state.wickets}',
                   style: const TextStyle(fontWeight: FontWeight.w800),
                 ),
                 const SizedBox(height: 10),
@@ -1544,6 +1663,11 @@ class _MatchCenterScreenState extends State<MatchCenterScreen> {
                           '${view.state.batters.values.fold<int>(0, (a, b) => a + b.sixes)}',
                     ),
                   ],
+                ),
+                const SizedBox(height: 16),
+                PartnershipSection(
+                  partnerships: view.state.partnerships,
+                  nameOf: _name,
                 ),
               ],
             ),

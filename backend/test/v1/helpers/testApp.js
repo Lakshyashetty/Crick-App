@@ -14,6 +14,7 @@ export async function startTestApp({
   legacyBaileys,
   otpRandomInt,
   onScoreCommitted,
+  onPointsChanged,
 } = {}) {
   const app = express();
   const mergedEnv = {
@@ -26,9 +27,7 @@ export async function startTestApp({
     OTP_HMAC_KEY: TEST_OTP_HMAC,
     ...env,
   };
-  app.use(
-    '/api/v1',
-    createV1Router({
+  const router = createV1Router({
       store,
       secret,
       env: mergedEnv,
@@ -37,9 +36,10 @@ export async function startTestApp({
       legacyBaileys,
       otpRandomInt,
       onScoreCommitted,
+      onPointsChanged,
       logger: { error() {}, warn() {}, log() {} },
-    }),
-  );
+    });
+  app.use('/api/v1', router);
   const server = await new Promise((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
@@ -76,6 +76,7 @@ export async function startTestApp({
 
   return {
     request,
+    fixtureHooks: router.fixtureHooks,
     secret,
     base,
     env: mergedEnv,

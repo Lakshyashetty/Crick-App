@@ -2,11 +2,13 @@
  * In-memory implementation of the v1 store contract for HTTP/service tests.
  * Mirrors the snake_case row shapes returned by the PostgreSQL store.
  */
+import { matchAccess } from '../../../src/v1/matchAccess.js';
 
 const clone = (value) => (value == null ? value : JSON.parse(JSON.stringify(value)));
 
 const USER_FIELDS = {
   name: 'name',
+  email: 'email',
   username: 'username',
   bio: 'bio',
   city: 'city',
@@ -44,6 +46,9 @@ const TOURNAMENT_FIELDS = {
   registrationState: 'registration_state',
   rulesVersion: 'rules_version',
   ownerUserId: 'owner_user_id',
+  matchTypes: 'match_types',
+  squadLockAt: 'squad_lock_at',
+  registrationClosesAt: 'registration_closes_at',
 };
 
 function applyFields(target, fields, map, defaults = {}) {
@@ -61,6 +66,7 @@ export function createMemoryStore() {
     users: [],
     sessions: [],
     players: [],
+    grounds: [],
     teams: [],
     tournaments: [],
     matches: [],
@@ -79,6 +85,12 @@ export function createMemoryStore() {
     adminSessions: [],
     teamMemberships: [],
     teamInvitations: [],
+    tournamentMembers: [],
+    matchPlayers: [],
+    tournamentPermissions: [],
+    tournamentInvitations: [],
+    tournamentAnnouncements: [],
+    announcementApprovals: [],
     registrations: [],
     registrationRoster: {},
     tournamentRules: [],
@@ -201,6 +213,14 @@ export function createMemoryStore() {
       };
       state.tournaments.push(row);
       return row;
+    },
+    /** Gives every player of a team their own account, as the entry rule needs. */
+    registerTeamPlayers(teamId) {
+      for (const player of state.players.filter((p) => p.team_id === teamId)) {
+        if (state.teamMemberships.some((m) => m.player_id === player.id && m.state === 'active')) continue;
+        const user = this.seedUser({ id: `u_${player.id}`, name: player.name, username: `u_${player.id}`.toLowerCase() });
+        this.seedMembership({ id: `tm_${player.id}`, team_id: teamId, user_id: user.id, player_id: player.id });
+      }
     },
     seedMembership(membership) {
       const row = {
@@ -414,6 +434,333 @@ export function createMemoryStore() {
       return true;
     },
 
+    /* --------------------------- tournament collaboration (Phase 12) */
+    async findActiveTournamentMember(tournamentId, userId) {
+      return (
+        clone(
+          state.tournamentMembers.find(
+            (m) =>
+              m.tournament_id === tournamentId &&
+              m.user_id === userId &&
+              m.status === 'active',
+          ),
+        ) || null
+      );
+    },
+    async getTournamentMember(id) {
+      return clone(state.tournamentMembers.find((m) => m.id === id)) || null;
+    },
+    async listTournamentMembers(tournamentId) {
+      return clone(
+        state.tournamentMembers
+          .filter((m) => m.tournament_id === tournamentId && m.status !== 'removed')
+          .map((m) => {
+            const user = state.users.find((u) => u.id === m.user_id);
+            const team = state.teams.find((t) => t.id === m.team_id);
+            return {
+              ...m,
+              user_name: user?.name || '',
+              user_username: user?.username || '',
+              user_avatar: user?.avatar_url || '',
+              team_name: team?.name || '',
+              team_short_name: team?.short_name || '',
+            };
+          })
+          .sort((a, b) => Number(a.created_at) - Number(b.created_at)),
+      );
+    },
+    async listUserTournamentMemberTournamentIds(userId) {
+      return state.tournamentMembers
+        .filter((m) => m.user_id === userId && m.status === 'active')
+        .map((m) => ({ tournament_id: m.tournament_id }));
+    },
+    async insertTournamentMember(row) {
+      const exists = state.tournamentMembers.some(
+        (m) =>
+          m.tournament_id === row.tournament_id &&
+          m.user_id === (row.user_id ?? null) &&
+          m.status === 'active',
+      );
+      if (exists) return null;
+      const full = {
+        user_id: null,
+        role: 'viewer',
+        status: 'active',
+        team_id: null,
+        invited_by: null,
+        updated_at: row.created_at,
+        ...clone(row),
+      };
+      state.tournamentMembers.push(full);
+      return clone(full);
+    },
+    async updateTournamentMember(id, fields) {
+      const row = state.tournamentMembers.find((m) => m.id === id);
+      if (!row) return null;
+      if (fields.role !== undefined) row.role = fields.role;
+      if (fields.status !== undefined) row.status = fields.status;
+      if (fields.team_id !== undefined) row.team_id = fields.team_id;
+      if (fields.updated_at !== undefined) row.updated_at = fields.updated_at;
+      return clone(row);
+    },
+    async listTournamentMemberPermissions(memberIds) {
+      return clone(
+        state.tournamentPermissions.filter(
+          (p) => (memberIds || []).includes(p.tournament_member_id) && p.granted,
+        ),
+      );
+    },
+    async replaceTournamentMemberPermissions(memberId, keys = [], timestamp) {
+      state.tournamentPermissions = state.tournamentPermissions.filter(
+        (p) => p.tournament_member_id !== memberId,
+      );
+      const unique = [...new Set((keys || []).map((k) => String(k)))];
+      for (const key of unique) {
+        state.tournamentPermissions.push({
+          id: `tperm_${state.tournamentPermissions.length + 1}`,
+          tournament_member_id: memberId,
+          permission_key: key,
+          granted: true,
+          updated_at: timestamp,
+        });
+      }
+      return unique;
+    },
+    async createTournamentInvitation(row) {
+      const full = {
+        invited_user_id: null,
+        phone_e164: null,
+        team_id: null,
+        permissions: [],
+        invited_by: null,
+        accepted_by: null,
+        accepted_at: null,
+        revoked_at: null,
+        ...clone(row),
+      };
+      state.tournamentInvitations.push(full);
+      return clone(full);
+    },
+    async findTournamentInvitationByTokenHash(hash) {
+      return clone(state.tournamentInvitations.find((i) => i.token_hash === hash)) || null;
+    },
+    async getTournamentInvitation(id) {
+      return clone(state.tournamentInvitations.find((i) => i.id === id)) || null;
+    },
+    async listTournamentInvitations(tournamentId) {
+      return clone(
+        state.tournamentInvitations
+          .filter((i) => i.tournament_id === tournamentId)
+          .map((i) => {
+            const user = state.users.find((u) => u.id === i.invited_user_id);
+            return {
+              ...i,
+              invited_user_name: user?.name || '',
+              invited_user_username: user?.username || '',
+            };
+          })
+          .sort((a, b) => Number(b.created_at) - Number(a.created_at)),
+      );
+    },
+    async revokeTournamentInvitation(id, tournamentId, timestamp) {
+      const inv = state.tournamentInvitations.find(
+        (i) =>
+          i.id === id &&
+          i.tournament_id === tournamentId &&
+          !i.revoked_at &&
+          !i.accepted_at,
+      );
+      if (!inv) return false;
+      inv.revoked_at = timestamp;
+      return true;
+    },
+    async acceptTournamentInvitation(invitationId, { memberId, userId, timestamp }) {
+      const inv = state.tournamentInvitations.find(
+        (i) =>
+          i.id === invitationId &&
+          !i.accepted_at &&
+          !i.revoked_at &&
+          Number(i.expires_at) > timestamp,
+      );
+      if (!inv) return null;
+      inv.accepted_by = userId;
+      inv.accepted_at = timestamp;
+      const existing = state.tournamentMembers.find(
+        (m) =>
+          m.tournament_id === inv.tournament_id &&
+          m.user_id === userId &&
+          m.status === 'active',
+      );
+      if (existing) {
+        return { invitation: clone(inv), membership: clone(existing), alreadyMember: true };
+      }
+      const membership = {
+        id: memberId,
+        tournament_id: inv.tournament_id,
+        user_id: userId,
+        role: inv.role,
+        status: 'active',
+        team_id: inv.team_id ?? null,
+        invited_by: inv.invited_by ?? null,
+        created_at: timestamp,
+        updated_at: timestamp,
+      };
+      state.tournamentMembers.push(membership);
+      for (const key of [...new Set(inv.permissions || [])]) {
+        state.tournamentPermissions.push({
+          id: `tperm_${state.tournamentPermissions.length + 1}`,
+          tournament_member_id: memberId,
+          permission_key: String(key),
+          granted: true,
+          updated_at: timestamp,
+        });
+      }
+      return { invitation: clone(inv), membership: clone(membership), alreadyMember: false };
+    },
+    async createTournamentAnnouncement(row) {
+      const full = {
+        category: 'general',
+        status: 'draft',
+        pinned: false,
+        image_url: '',
+        attachment_url: '',
+        scheduled_at: null,
+        created_by: null,
+        approved_by: null,
+        published_at: null,
+        rejection_reason: '',
+        ...clone(row),
+        updated_at: row.created_at,
+      };
+      state.tournamentAnnouncements.push(full);
+      return clone(full);
+    },
+    async getTournamentAnnouncement(id) {
+      return clone(state.tournamentAnnouncements.find((a) => a.id === id)) || null;
+    },
+    async listTournamentAnnouncements(tournamentId) {
+      return clone(
+        state.tournamentAnnouncements
+          .filter((a) => a.tournament_id === tournamentId)
+          .map((a) => {
+            const creator = state.users.find((u) => u.id === a.created_by);
+            const approver = state.users.find((u) => u.id === a.approved_by);
+            return {
+              ...a,
+              creator_name: creator?.name || '',
+              creator_username: creator?.username || '',
+              approver_name: approver?.name || '',
+            };
+          })
+          .sort(
+            (a, b) =>
+              Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
+              Number(b.published_at || b.created_at) - Number(a.published_at || a.created_at),
+          ),
+      );
+    },
+    async updateTournamentAnnouncement(id, fields) {
+      const row = state.tournamentAnnouncements.find((a) => a.id === id);
+      if (!row) return null;
+      const map = {
+        title: 'title',
+        message: 'message',
+        category: 'category',
+        status: 'status',
+        pinned: 'pinned',
+        image_url: 'image_url',
+        attachment_url: 'attachment_url',
+        scheduled_at: 'scheduled_at',
+        approved_by: 'approved_by',
+        published_at: 'published_at',
+        rejection_reason: 'rejection_reason',
+        updated_at: 'updated_at',
+      };
+      for (const [key, value] of Object.entries(fields || {})) {
+        if (!map[key] || value === undefined) continue;
+        row[map[key]] = clone(value);
+      }
+      return clone(row);
+    },
+    async deleteTournamentAnnouncement(id) {
+      const index = state.tournamentAnnouncements.findIndex((a) => a.id === id);
+      if (index < 0) return false;
+      state.tournamentAnnouncements.splice(index, 1);
+      return true;
+    },
+    async insertAnnouncementApproval(row) {
+      const full = {
+        reviewer_id: null,
+        rejection_reason: '',
+        ...clone(row),
+      };
+      state.announcementApprovals.push(full);
+      return clone(full);
+    },
+    async listAnnouncementApprovals(announcementId) {
+      return clone(
+        state.announcementApprovals
+          .filter((a) => a.announcement_id === announcementId)
+          .sort((a, b) => Number(b.reviewed_at) - Number(a.reviewed_at)),
+      );
+    },
+    async replaceRegistrationRoster(registrationId, playerIds = [], timestamp) {
+      if (!state.registrations.some((r) => r.id === registrationId)) return false;
+      state.registrationRoster[registrationId] = [...playerIds];
+      const reg = state.registrations.find((r) => r.id === registrationId);
+      if (reg) reg.updated_at = timestamp;
+      return true;
+    },
+    async listApprovedRegistrations(tournamentId) {
+      return clone(
+        state.registrations
+          .filter((r) => r.tournament_id === tournamentId && r.status === 'approved')
+          .map((r) => {
+            const team = state.teams.find((t) => t.id === r.team_id);
+            return {
+              ...r,
+              team_name: team?.name || '',
+              team_short_name: team?.short_name || '',
+              team_color: team?.color ?? 0,
+            };
+          }),
+      );
+    },
+    async listRegistrationsForTeams(tournamentId, teamIds = []) {
+      return clone(
+        state.registrations
+          .filter((r) => r.tournament_id === tournamentId && (teamIds || []).includes(r.team_id))
+          .map((r) => {
+            const team = state.teams.find((t) => t.id === r.team_id);
+            return {
+              ...r,
+              team_name: team?.name || '',
+              team_short_name: team?.short_name || '',
+            };
+          }),
+      );
+    },
+
+    /* grounds */
+    async insertGround(row) {
+      if (await this.findGround(row.city_key, row.name_key)) return null;
+      state.grounds.push(clone(row));
+      return clone(row);
+    },
+    async findGround(cityKey, nameKey) {
+      return clone(state.grounds.find((g) => g.city_key === cityKey && g.name_key === nameKey)) || null;
+    },
+    async searchGrounds({ cityKey = '', words = [], limit = 60 }) {
+      const here = (g) => (g.city_key === cityKey ? 1 : 0);
+      return clone(
+        state.grounds
+          .filter((g) => !g.hidden && words.every((w) => g.name_key.includes(w)))
+          .filter((g) => !cityKey || here(g) || words.length)
+          .sort((a, b) => here(b) - here(a) || a.name.localeCompare(b.name))
+          .slice(0, limit),
+      );
+    },
+
     /* matches */
     async getMatch(id) {
       return clone(state.matches.find((m) => m.id === id)) || null;
@@ -444,6 +791,15 @@ export function createMemoryStore() {
       old.revoked_reason = 'rotated';
       old.replaced_by = newRow.id;
       old.last_used_at = timestamp;
+      state.sessions.push(clone(newRow));
+      return true;
+    },
+    async replaceLostSession(oldId, lostId, newRow, timestamp) {
+      const lost = state.sessions.find((s) => s.id === lostId);
+      if (!lost || lost.revoked_at) return false;
+      lost.revoked_at = timestamp;
+      lost.revoked_reason = 'superseded';
+      state.sessions.find((s) => s.id === oldId).replaced_by = newRow.id;
       state.sessions.push(clone(newRow));
       return true;
     },
@@ -546,6 +902,12 @@ export function createMemoryStore() {
     },
     async countOtpChallengesByIpSince(ipHash, since) {
       return state.otpChallenges.filter((c) => c.request_ip_hash === ipHash && c.created_at >= since).length;
+    },
+    async findOldestOtpChallengeByPhoneSince(phone, since) {
+      const rows = state.otpChallenges
+        .filter((c) => c.phone_e164 === phone && c.created_at >= since)
+        .sort((a, b) => a.created_at - b.created_at);
+      return clone(rows[0]) || null;
     },
     async findLatestOtpChallengeByPhone(phone) {
       const rows = state.otpChallenges.filter((c) => c.phone_e164 === phone).sort((a, b) => b.created_at - a.created_at);
@@ -686,13 +1048,15 @@ export function createMemoryStore() {
       }
       return count;
     },
-    async claimDueJobs({ workerId, timestamp, leaseMs = 60_000, limit = 10, categories = null }) {
+    async claimDueJobs({ workerId, timestamp, leaseMs = 60_000, limit = 10, categories = null, ids = null, exclude = null }) {
       const due = state.jobs
         .filter(
           (j) =>
             j.status === 'queued' &&
             j.available_at <= timestamp &&
-            (!categories || categories.includes(j.category)),
+            (!categories || categories.includes(j.category)) &&
+            (!ids || ids.includes(j.id)) &&
+            (!exclude || !exclude.includes(j.category)),
         )
         .sort((a, b) => a.priority - b.priority || a.available_at - b.available_at)
         .slice(0, limit);
@@ -1005,7 +1369,7 @@ export function createMemoryStore() {
       return clone(row);
     },
     async createTeamInvitation(row) {
-      const full = { phone_e164: null, role: 'player', invited_by: null, accepted_by: null, accepted_at: null, revoked_at: null, ...clone(row) };
+      const full = { phone_e164: null, player_id: null, registration_id: null, role: 'player', invited_by: null, accepted_by: null, accepted_at: null, revoked_at: null, ...clone(row) };
       state.teamInvitations.push(full);
       return clone(full);
     },
@@ -1016,7 +1380,101 @@ export function createMemoryStore() {
       return clone(state.teamInvitations.find((i) => i.id === id)) || null;
     },
     async listTeamInvitations(teamId) {
-      return clone(state.teamInvitations.filter((i) => i.team_id === teamId));
+      return clone(state.teamInvitations.filter((i) => i.team_id === teamId && !i.player_id));
+    },
+    async listPlayerInvitations(registrationId, playerIds, validUntil) {
+      return clone(
+        state.teamInvitations.filter(
+          (i) =>
+            i.registration_id === registrationId &&
+            playerIds.includes(i.player_id) &&
+            !i.accepted_at &&
+            !i.revoked_at &&
+            i.expires_at > validUntil,
+        ),
+      );
+    },
+    async linkTeamPlayer({ teamId, playerId, userId, membershipId, role = 'player', timestamp }) {
+      if (!state.players.some((p) => p.id === playerId && p.team_id === teamId)) return { error: 'PLAYER_NOT_FOUND' };
+      const active = state.teamMemberships.filter((m) => m.state === 'active' && m.user_id);
+      const holder = active.find((m) => m.player_id === playerId);
+      if (holder && holder.team_id === teamId) {
+        return holder.user_id === userId
+          ? { membership: clone(holder), alreadyMember: true }
+          : { error: 'PLAYER_ALREADY_LINKED' };
+      }
+      if (holder) holder.player_id = null;
+      const mine = active.find((m) => m.team_id === teamId && m.user_id === userId);
+      if (mine) {
+        if (mine.player_id) return { error: 'ACCOUNT_ALREADY_LINKED', membership: clone(mine) };
+        mine.player_id = playerId;
+        return { membership: clone(mine), alreadyMember: true };
+      }
+      const membership = await this.insertTeamMembership({
+        id: membershipId, team_id: teamId, user_id: userId, player_id: playerId, role, created_at: timestamp,
+      });
+      return { membership, alreadyMember: false };
+    },
+    async updatePlayer(id, fields) {
+      const row = state.players.find((p) => p.id === id);
+      if (row) Object.assign(row, fields);
+      return clone(row) || null;
+    },
+    async removePlayerFromTeam(teamId, playerId, timestamp) {
+      for (const m of state.teamMemberships) {
+        if (m.team_id !== teamId || m.player_id !== playerId || m.state !== 'active') continue;
+        if (m.role === 'player') Object.assign(m, { state: 'removed', left_at: timestamp });
+        m.player_id = null;
+      }
+      const played = (state.matchPlayers || []).some((p) => p.player_id === playerId);
+      const index = state.players.findIndex((p) => p.id === playerId);
+      if (played) state.players[index].team_id = null;
+      else state.players.splice(index, 1);
+    },
+    async teamInUse(id) {
+      return (
+        state.matches.some((m) => m.team_a_id === id || m.team_b_id === id) ||
+        state.registrations.some((r) => r.team_id === id && ['submitted', 'approved', 'waitlisted'].includes(r.status))
+      );
+    },
+    async listActiveRegistrationsOfPlayer(playerId) {
+      const out = [];
+      for (const r of state.registrations) {
+        if (!['submitted', 'approved', 'waitlisted'].includes(r.status)) continue;
+        if (!(await this.listRegistrationRoster(r.id)).some((x) => x.player_id === playerId)) continue;
+        out.push({ ...clone(r), tournament_name: state.tournaments.find((t) => t.id === r.tournament_id)?.name });
+      }
+      return out;
+    },
+    async listPlayersInOtherTeams(tournamentId, teamId, userIds) {
+      const out = [];
+      for (const r of state.registrations) {
+        if (r.tournament_id !== tournamentId || r.team_id === teamId) continue;
+        if (!['submitted', 'approved', 'waitlisted'].includes(r.status)) continue;
+        for (const p of await this.listRegistrationRoster(r.id)) {
+          if (!userIds.includes(p.linked_user_id)) continue;
+          out.push({
+            user_id: p.linked_user_id,
+            name: state.users.find((u) => u.id === p.linked_user_id)?.name,
+            team_name: state.teams.find((t) => t.id === r.team_id)?.name,
+          });
+        }
+      }
+      return out;
+    },
+    async listPlayerLinks(teamId, playerIds) {
+      return clone(
+        state.teamMemberships.filter(
+          (m) => m.team_id === teamId && m.state === 'active' && m.user_id && playerIds.includes(m.player_id),
+        ),
+      );
+    },
+    async revokePlayerInvitations(teamId, playerId, timestamp) {
+      for (const inv of state.teamInvitations) {
+        if (inv.team_id === teamId && inv.player_id === playerId && !inv.registration_id && !inv.accepted_at && !inv.revoked_at) {
+          inv.revoked_at = timestamp;
+        }
+      }
     },
     async revokeTeamInvitation(id, teamId, timestamp) {
       const inv = state.teamInvitations.find(
@@ -1031,6 +1489,15 @@ export function createMemoryStore() {
         (i) => i.id === invitationId && !i.accepted_at && !i.revoked_at && i.expires_at > timestamp,
       );
       if (!inv) return null;
+      if (inv.player_id) {
+        const linked = await this.linkTeamPlayer({
+          teamId: inv.team_id, playerId: inv.player_id, userId, membershipId, role: inv.role, timestamp,
+        });
+        if (linked.error) return linked;
+        inv.accepted_by = userId;
+        inv.accepted_at = timestamp;
+        return { invitation: clone(inv), ...linked };
+      }
       inv.accepted_by = userId;
       inv.accepted_at = timestamp;
       const existing = state.teamMemberships.find(
@@ -1077,6 +1544,9 @@ export function createMemoryStore() {
         reviewed_by: null,
         reviewed_at: null,
         updated_at: row.created_at,
+        players_required: false,
+        wait_reason: '',
+        completed_at: null,
         ...clone(row),
       };
       state.registrations.push(full);
@@ -1113,7 +1583,19 @@ export function createMemoryStore() {
       return ids
         .map((playerId, index) => {
           const p = state.players.find((x) => x.id === playerId);
-          return p ? { player_id: p.id, batting_order: index + 1, name: p.name, role: p.role } : null;
+          if (!p) return null;
+          const link = state.teamMemberships.find(
+            (m) => m.player_id === p.id && m.team_id === p.team_id && m.state === 'active' && m.user_id,
+          );
+          const user = link && state.users.find((u) => u.id === link.user_id);
+          return {
+            player_id: p.id,
+            batting_order: index + 1,
+            name: p.name,
+            role: p.role,
+            linked_user_id: link?.user_id ?? null,
+            linked_username: user?.username ?? null,
+          };
         })
         .filter(Boolean);
     },
@@ -1122,12 +1604,85 @@ export function createMemoryStore() {
         (r) => r.tournament_id === tournamentId && r.status === 'approved',
       ).length;
     },
-    async setRegistrationStatus(id, { status, feeStatus = null, note = null, reviewedBy = null, timestamp }) {
+    async countSubmittedRegistrations(tournamentId) {
+      return state.registrations.filter(
+        (r) => r.tournament_id === tournamentId && r.status === 'submitted',
+      ).length;
+    },
+    async moveRegistration(id, { fromStatus, fromReason, status, waitReason, completedAt = null, timestamp }) {
+      const row = state.registrations.find(
+        (r) => r.id === id && r.status === fromStatus && r.wait_reason === fromReason,
+      );
+      if (!row) return null;
+      Object.assign(row, { status, wait_reason: waitReason, completed_at: completedAt, updated_at: timestamp });
+      return clone(row);
+    },
+    async listFullWaitlist(tournamentId) {
+      return clone(
+        state.registrations
+          .filter((r) => r.tournament_id === tournamentId && r.status === 'waitlisted' && r.wait_reason === 'full')
+          .sort((a, b) => a.completed_at - b.completed_at || a.id.localeCompare(b.id)),
+      );
+    },
+    async listTournamentsWithFullWaitlist() {
+      return [
+        ...new Set(
+          state.registrations
+            .filter((r) => r.status === 'waitlisted' && r.wait_reason === 'full')
+            .map((r) => r.tournament_id),
+        ),
+      ];
+    },
+    async listOpenPlayerRegistrations(teamId) {
+      return clone(
+        state.registrations.filter(
+          (r) => r.team_id === teamId && r.players_required && ['submitted', 'waitlisted'].includes(r.status),
+        ),
+      );
+    },
+    async listWaitingWithDeadline(before) {
+      return clone(
+        state.registrations.filter((r) => {
+          const t = state.tournaments.find((x) => x.id === r.tournament_id);
+          return (
+            r.status === 'waitlisted' &&
+            r.wait_reason === 'players' &&
+            t?.registration_closes_at != null &&
+            t.registration_closes_at <= before &&
+            ['published', 'in_progress'].includes(t.state)
+          );
+        }),
+      );
+    },
+    async listReadyWaitingRegistrations() {
+      const out = [];
+      for (const r of state.registrations) {
+        if (r.status !== 'waitlisted' || r.wait_reason !== 'players') continue;
+        const roster = await this.listRegistrationRoster(r.id);
+        if (roster.every((p) => p.linked_user_id)) out.push(clone(r));
+      }
+      return out;
+    },
+    async closeDueRegistrations(timestamp) {
+      let count = 0;
+      for (const t of state.tournaments) {
+        if (t.registration_state !== 'open' || t.registration_closes_at == null) continue;
+        if (t.registration_closes_at > timestamp) continue;
+        t.registration_state = 'closed';
+        count += 1;
+      }
+      return count;
+    },
+    async setRegistrationStatus(
+      id,
+      { status, feeStatus = null, note = null, reviewedBy = null, waitReason = null, timestamp },
+    ) {
       const row = state.registrations.find((r) => r.id === id);
       if (!row) return null;
       row.status = status;
       if (feeStatus !== null) row.fee_status = feeStatus;
       if (note !== null) row.note = note;
+      if (waitReason !== null) row.wait_reason = waitReason;
       if (reviewedBy !== null) {
         row.reviewed_by = reviewedBy;
         row.reviewed_at = timestamp;
@@ -1145,12 +1700,17 @@ export function createMemoryStore() {
       if (!['submitted', 'waitlisted'].includes(reg.status)) {
         return { error: 'NOT_REVIEWABLE', registration: clone(reg) };
       }
+      if (reg.players_required) {
+        const missing = (await this.listRegistrationRoster(reg.id)).filter((p) => !p.linked_user_id);
+        if (missing.length) return { error: 'PLAYERS_PENDING', missing };
+      }
       const cap = Number(tournament.capacity || 0) || Number(tournament.team_target || 0) || 0;
       const approved = state.registrations.filter(
         (r) => r.tournament_id === tournamentId && r.status === 'approved',
       ).length;
       if (cap > 0 && approved >= cap) return { full: true, capacity: cap, approved };
       reg.status = 'approved';
+      reg.wait_reason = '';
       reg.reviewed_by = reviewerId;
       reg.reviewed_at = timestamp;
       reg.updated_at = timestamp;
@@ -1170,10 +1730,11 @@ export function createMemoryStore() {
     async getTournamentRules(tournamentId) {
       return clone(state.tournamentRules.find((r) => r.tournament_id === tournamentId)) || null;
     },
-    async upsertTournamentRules(row) {
+    async upsertTournamentRules(row, expectedVersion) {
       const index = state.tournamentRules.findIndex((r) => r.tournament_id === row.tournament_id);
       if (index >= 0) {
         const existing = state.tournamentRules[index];
+        if (Number(existing.version) !== expectedVersion) return null;
         const merged = { ...existing, ...clone(row), version: Number(existing.version || 1) + 1 };
         state.tournamentRules[index] = merged;
         return clone(merged);
@@ -1218,6 +1779,18 @@ export function createMemoryStore() {
       state.fixtures.push(full);
       return clone(full);
     },
+    async createFixtures(rows) {
+      const saved = [];
+      for (const row of rows) saved.push(await this.createFixture(row));
+      return saved;
+    },
+    async getFixtureByMatch(matchId) {
+      return clone(state.fixtures.find((f) => f.match_id === matchId)) || null;
+    },
+    async deleteTournamentStage(id) {
+      state.stages = state.stages.filter((s) => s.id !== id);
+      state.fixtures = state.fixtures.filter((f) => f.stage_id !== id);
+    },
     async getFixture(id) {
       return clone(state.fixtures.find((f) => f.id === id)) || null;
     },
@@ -1244,6 +1817,7 @@ export function createMemoryStore() {
         winnerTeamId: 'winner_team_id',
         resultText: 'result_text',
         placeholder: 'placeholder',
+        bonusEligible: 'bonus_eligible',
         updatedAt: 'updated_at',
       };
       for (const [key, value] of Object.entries(fields || {})) {
@@ -1275,6 +1849,23 @@ export function createMemoryStore() {
       state.matches.push(match);
       return clone(match);
     },
+    async listScorableMatchIds(userId) {
+      const ids = [];
+      for (const match of state.matches) {
+        if (!['setup', 'live'].includes(match.status)) continue;
+        if ((await matchAccess({ store: this, user: { sub: userId }, match })).canScore) ids.push(match.id);
+      }
+      return ids;
+    },
+    async countMatchPlayers(ids) {
+      const counts = new Map();
+      for (const row of state.matchPlayers || []) {
+        if (!(ids || []).includes(row.match_id)) continue;
+        const key = `${row.match_id}|${row.team_id}`;
+        counts.set(key, { match_id: row.match_id, team_id: row.team_id, players: (counts.get(key)?.players || 0) + 1 });
+      }
+      return [...counts.values()];
+    },
     async listInningsForMatches(ids) {
       return clone(state.innings.filter((i) => (ids || []).includes(i.match_id)));
     },
@@ -1299,11 +1890,16 @@ export function createMemoryStore() {
     async getScorerLease(matchId) {
       return clone(state.scoreLeases[matchId]) || null;
     },
-    async acquireScorerLease({ matchId, userId, ttlMs, timestamp }) {
+    async acquireScorerLease({ matchId, userId, ttlMs, timestamp, deviceId = null, force = false }) {
       const match = state.matches.find((m) => m.id === matchId);
       if (!match) return { error: 'MATCH_NOT_FOUND' };
       const revision = Number(match.revision || 0);
       const existing = state.scoreLeases[matchId];
+      const same =
+        existing?.scorer_user_id === userId &&
+        (!deviceId || !existing.device_id || existing.device_id === deviceId);
+      const active = existing && existing.lease_expires_at > timestamp;
+      const resumed = Boolean(same && deviceId && existing.device_id === deviceId);
       if (!existing) {
         state.scoreLeases[matchId] = {
           match_id: matchId,
@@ -1312,11 +1908,13 @@ export function createMemoryStore() {
           lease_expires_at: timestamp + ttlMs,
           created_at: timestamp,
           updated_at: timestamp,
+          device_id: deviceId,
         };
-      } else if (existing.scorer_user_id === userId && existing.lease_expires_at > timestamp) {
+      } else if (same && active) {
+        existing.device_id = deviceId ?? existing.device_id;
         existing.lease_expires_at = timestamp + ttlMs;
         existing.updated_at = timestamp;
-      } else if (existing.scorer_user_id !== userId && existing.lease_expires_at > timestamp) {
+      } else if (active && !force) {
         return {
           held: true,
           scorerUserId: existing.scorer_user_id,
@@ -1325,6 +1923,7 @@ export function createMemoryStore() {
         };
       } else {
         existing.scorer_user_id = userId;
+        existing.device_id = deviceId;
         existing.epoch += 1;
         existing.lease_expires_at = timestamp + ttlMs;
         existing.updated_at = timestamp;
@@ -1338,6 +1937,7 @@ export function createMemoryStore() {
           leaseExpiresAt: row.lease_expires_at,
         },
         revision,
+        resumed,
       };
     },
     async releaseScorerLease({ matchId, userId, timestamp }) {
@@ -1874,6 +2474,20 @@ export function createMemoryStore() {
     },
     async getStream(id) {
       return clone(state.streams.find((s) => s.id === id)) || null;
+    },
+    async getMatchStream(matchId, { own = false } = {}) {
+      const found = state.streams
+        .filter((s) => s.match_id === matchId && (s.is_match_stream || (!own && ['live', 'ended'].includes(s.status))))
+        .sort((a, b) => (b.is_match_stream ? 1 : 0) - (a.is_match_stream ? 1 : 0) || (b.status === 'live') - (a.status === 'live') || b.updated_at - a.updated_at);
+      return clone(found[0]) || null;
+    },
+    async saveMatchStream(row) {
+      const known = state.streams.find((s) => s.match_id === row.matchId && s.is_match_stream);
+      if (Number(known?.version || 0) !== row.expectedVersion) return null;
+      const fields = { title: row.title, provider: row.provider, playback_url: row.playbackUrl, status: row.status, updated_at: row.at };
+      if (known) Object.assign(known, fields, { version: known.version + 1 });
+      else state.streams.push({ id: row.id, match_id: row.matchId, poster_url: '', created_by: row.userId, created_at: row.at, is_match_stream: true, version: 1, ...fields });
+      return clone(known || state.streams.at(-1));
     },
     async insertStream(row) {
       const full = { match_id: null, title: '', provider: 'external', poster_url: '', status: 'offline', ingest_key: '', created_by: null, last_checked_at: null, ...clone(row), updated_at: row.created_at };

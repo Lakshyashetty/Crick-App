@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createMemoryStore } from './helpers/memoryStore.js';
 import { startTestApp } from './helpers/testApp.js';
+import { isTestPhone, testLoginCode } from '../../src/v1/otp.js';
 
 async function setup(env = {}) {
   const store = createMemoryStore();
@@ -88,13 +89,27 @@ test('OTP send stores only a digest, clears queue payload, verifies and onboards
   assert.equal(meBefore.status, 200);
   assert.equal(meBefore.body.user.onboardingCompleted, false);
 
-  const onboard = await app.request('POST', '/auth/onboarding', {
+  // Email is mandatory while creating the player profile.
+  const noEmail = await app.request('POST', '/auth/onboarding', {
     token: verified.body.accessToken,
     body: { name: 'OTP Player', username: 'otp_player', termsVersion: 'v1' },
+  });
+  assert.equal(noEmail.status, 422);
+  assert.equal(noEmail.body.error.details.field, 'email');
+
+  const onboard = await app.request('POST', '/auth/onboarding', {
+    token: verified.body.accessToken,
+    body: {
+      name: 'OTP Player',
+      username: 'otp_player',
+      email: 'OTP.Player@Example.com',
+      termsVersion: 'v1',
+    },
   });
   assert.equal(onboard.status, 200, JSON.stringify(onboard.body));
   assert.equal(onboard.body.user.onboardingCompleted, true);
   assert.equal(onboard.body.user.username, 'otp_player');
+  assert.equal(onboard.body.user.email, 'otp.player@example.com');
   assert.equal(onboard.body.user.termsVersion, 'v1');
 
   // The same phone returns the same account (restore), not a duplicate.
@@ -118,16 +133,22 @@ test('OTP resend supersedes the old challenge and enforces expiry and attempt li
   const first = await app.request('POST', '/auth/otp/send', { body: { phone: '9876543210' } });
   assert.equal(first.status, 202);
 
-  // Resend cooldown is temporarily disabled (owner request).
+  // Resend waits for its cooldown, and the app is told when it may.
+  assert.equal(first.body.resendAt, 1_700_000_000_000 + 60_000);
   const early = await app.request('POST', '/auth/otp/resend', {
     body: { challengeId: first.body.challengeId },
   });
-  assert.equal(early.status, 202, JSON.stringify(early.body));
-  assert.notEqual(early.body.challengeId, first.body.challengeId);
+  assert.equal(early.status, 429, JSON.stringify(early.body));
+  assert.equal(early.body.error.code, 'OTP_RESEND_WAIT');
+  assert.equal(early.body.error.message, 'Please wait 60 seconds before asking for a new code.');
+  advance(30_000);
+  const stillEarly = await app.request('POST', '/auth/otp/send', { body: { phone: '9876543210' } });
+  assert.equal(stillEarly.status, 429, 'a fresh send waits too');
+  assert.equal(stillEarly.body.error.message, 'Please wait 30 seconds before asking for a new code.');
 
-  advance(61_000);
+  advance(31_000);
   const resent = await app.request('POST', '/auth/otp/resend', {
-    body: { challengeId: early.body.challengeId },
+    body: { challengeId: first.body.challengeId },
   });
   assert.equal(resent.status, 202, JSON.stringify(resent.body));
   assert.notEqual(resent.body.challengeId, first.body.challengeId);
@@ -165,11 +186,57 @@ test('OTP resend supersedes the old challenge and enforces expiry and attempt li
   await app.close();
 });
 
-test('OTP sends are temporarily unlimited (owner request)', async () => {
-  const { app } = await setup();
+test('a number gets at most 5 codes an hour, and a network 15', async (t) => {
+  const { app, advance } = await setup();
+  t.after(() => app.close());
+  const send = (phone) => app.request('POST', '/auth/otp/send', { body: { phone } });
+  for (let i = 0; i < 5; i += 1) {
+    const res = await send('9876543210');
+    assert.equal(res.status, 202, `send ${i + 1}: ${JSON.stringify(res.body)}`);
+    advance(61_000);
+  }
+  const sixth = await send('9876543210');
+  assert.equal(sixth.status, 429);
+  assert.equal(sixth.body.error.code, 'OTP_LIMIT_REACHED');
+  assert.match(sixth.body.error.message, /^Too many codes were asked for this number\. Please try again in 55 minutes\.$/);
+  assert.equal(sixth.body.error.details.retryAfterSeconds, 3600 - 5 * 61);
+  advance(3600_000);
+  assert.equal((await send('9876543210')).status, 202, 'free again after an hour');
+
+  // Other numbers from the same network: 15 an hour in all.
+  advance(3600_001);
+  for (let i = 0; i < 15; i += 1) {
+    const res = await send(`98765432${String(i).padStart(2, '0')}`);
+    assert.equal(res.status, 202, `network send ${i + 1}: ${JSON.stringify(res.body)}`);
+  }
+  const blocked = await send('9123456789');
+  assert.equal(blocked.status, 429);
+  assert.match(blocked.body.error.message, /from this network/);
+});
+
+test('a code that was never delivered or was used does not hold back the next one', async () => {
+  const { store, app } = await setup();
+  const sent = await app.request('POST', '/auth/otp/send', { body: { phone: '9876543210' } });
+  assert.equal(sent.status, 202);
+  const verified = await app.request('POST', '/auth/otp/verify', {
+    body: { challengeId: sent.body.challengeId, code: '123456' },
+  });
+  assert.equal(verified.status, 200);
+  // Logged out and back in a moment later.
+  assert.equal((await app.request('POST', '/auth/otp/send', { body: { phone: '9876543210' } })).status, 202);
+  store.__state.otpChallenges.at(-1).delivery_status = 'failed';
+  assert.equal((await app.request('POST', '/auth/otp/send', { body: { phone: '9876543210' } })).status, 202);
+  await app.close();
+});
+
+test('test numbers are never limited', async () => {
+  const { app } = await setup({ TEST_LOGIN_CODE: '246810' });
   for (let i = 0; i < 8; i += 1) {
-    const res = await app.request('POST', '/auth/otp/send', { body: { phone: '9876543210' } });
-    assert.equal(res.status, 202, `send ${i + 1} failed`);
+    const res = await app.request('POST', '/auth/otp/send', { body: { phone: '1000000001' } });
+    assert.equal(res.status, 202, `send ${i + 1}`);
+    assert.equal(res.body.resendAt, 1_700_000_000_000, 'no countdown either');
+    const again = await app.request('POST', '/auth/otp/resend', { body: { challengeId: res.body.challengeId } });
+    assert.equal(again.status, 202);
   }
   await app.close();
 });
@@ -191,4 +258,51 @@ test('production without a routed provider fails closed and never verifies', asy
   });
   assert.equal(verify.status, 400);
   await app.close();
+});
+
+test('test numbers log in, log out and log in again with the fixed code', async () => {
+  const { store, app, advance } = await setup({ TEST_LOGIN_CODE: '246810' });
+  const login = async (phone, code) => {
+    const sent = await app.request('POST', '/auth/otp/send', { body: { phone } });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    assert.ok(!JSON.stringify(sent.body).includes('246810'));
+    return app.request('POST', '/auth/otp/verify', { body: { challengeId: sent.body.challengeId, code } });
+  };
+  const first = await login('1000000001', '246810');
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(first.body.onboardingRequired, true);
+  assert.equal(store.__state.jobs.length, 0, 'no WhatsApp message for test numbers');
+  const setupDone = await app.request('POST', '/auth/onboarding', {
+    token: first.body.accessToken,
+    body: { name: 'Test One', username: 'test_one', email: 'one@example.com' },
+  });
+  assert.equal(setupDone.status, 200, JSON.stringify(setupDone.body));
+
+  await app.request('POST', '/auth/logout', { body: { refreshToken: first.body.refreshToken } });
+  const stale = await app.request('POST', '/auth/refresh', { body: { refreshToken: first.body.refreshToken } });
+  assert.equal(stale.status, 401);
+
+  const again = await login('+91 10000 00001', '246810');
+  assert.equal(again.body.newUser, false);
+  assert.equal(again.body.onboardingRequired, false);
+  assert.equal(again.body.user.username, 'test_one');
+
+  assert.equal((await login('1000000001', '111111')).status, 400);
+  // Real numbers never accept the test code.
+  assert.equal((await login('9876543210', '246810')).status, 400);
+  advance(61_000);
+  assert.equal((await login('9876543210', '123456')).status, 200);
+  await app.close();
+});
+
+test('test numbers do not work on a production server or without the setting', () => {
+  assert.equal(testLoginCode({ TEST_LOGIN_CODE: '246810', APP_ENV: 'production' }), '');
+  assert.equal(testLoginCode({ TEST_LOGIN_CODE: '246810', NODE_ENV: 'production' }), '');
+  assert.equal(testLoginCode({}), '');
+  assert.equal(testLoginCode({ TEST_LOGIN_CODE: '12' }), '');
+  assert.equal(testLoginCode({ TEST_LOGIN_CODE: '246810', APP_ENV: 'development' }), '246810');
+  for (const phone of ['+919876543210', '+911000000000', '+9110000000010', '+9211000000001']) {
+    assert.equal(isTestPhone(phone), false, phone);
+  }
+  assert.equal(isTestPhone('+911000000999'), true);
 });

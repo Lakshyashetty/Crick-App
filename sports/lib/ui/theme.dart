@@ -379,6 +379,16 @@ class AppTheme {
           ),
         ),
       ),
+      switchTheme: SwitchThemeData(
+        // The standard knob of a switch that is off has the colour of its track.
+        thumbColor: WidgetStateProperty.resolveWith(
+          (states) =>
+              states.contains(WidgetState.selected) ||
+                  states.contains(WidgetState.disabled)
+              ? null
+              : onSurfaceVariant,
+        ),
+      ),
       snackBarTheme: SnackBarThemeData(
         behavior: SnackBarBehavior.floating,
         backgroundColor: containerHigh,

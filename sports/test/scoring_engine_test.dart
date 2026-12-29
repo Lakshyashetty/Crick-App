@@ -52,6 +52,54 @@ BallEvent ball({
 );
 
 void main() {
+  test('this over starts again with the first ball of the next over', () {
+    final events = [
+      for (var i = 1; i <= 6; i++) ball(seq: i),
+      ball(seq: 7, extras: 1, type: ExtraType.wide),
+      ball(seq: 8, runs: 4),
+    ];
+    List<int> seqs(int count) =>
+        [for (final event in ballsOfThisOver(events.take(count).toList())) event.seq];
+    expect(seqs(0), isEmpty);
+    expect(seqs(6), [1, 2, 3, 4, 5, 6]);
+    expect(seqs(7), [7]);
+    expect(seqs(8), [7, 8]);
+  });
+
+  test('a maiden is an over without runs charged to its bowler', () {
+    const none = ExtraType.none;
+    int maidens(List<(int, int, ExtraType)> over, {String lastBowler = 'bowl1'}) {
+      final events = [
+        for (final (i, (runs, extras, type)) in over.indexed)
+          ball(
+            seq: i + 1,
+            runs: runs,
+            extras: extras,
+            type: type,
+            bowler: i == over.length - 1 ? lastBowler : 'bowl1',
+          ),
+      ];
+      return engine
+          .compute(
+            innings: innings(),
+            events: events,
+            battingOrder: order,
+            oversLimit: 20,
+          )
+          .bowlers['bowl1']!
+          .maidens;
+    }
+
+    final dots = List.filled(6, (0, 0, none));
+    expect(maidens(dots), 1);
+    expect(maidens(dots.sublist(1)), 0);
+    expect(maidens([...dots.sublist(1), (1, 0, none)]), 0);
+    // Leg byes are not charged to the bowler, a wide is.
+    expect(maidens([...dots.sublist(1), (0, 1, ExtraType.legBye)]), 1);
+    expect(maidens([(0, 1, ExtraType.wide), ...dots]), 0);
+    expect(maidens(dots, lastBowler: 'bowl2'), 0);
+  });
+
   test('counts a simple over and swaps strike at the end', () {
     final events = [
       ball(seq: 1, runs: 1),

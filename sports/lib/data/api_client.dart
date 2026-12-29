@@ -5,6 +5,116 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import 'api.dart';
+import 'scoring_results.dart';
+import 'server_message.dart';
+
+/// One batter at the crease in a live score.
+class LiveBatter {
+  const LiveBatter({
+    required this.name,
+    required this.runs,
+    required this.balls,
+    required this.strikeRate,
+    required this.onStrike,
+  });
+
+  factory LiveBatter.fromJson(Map<String, dynamic> json) => LiveBatter(
+    name: json['name']?.toString() ?? 'Player',
+    runs: (json['runs'] as num?)?.toInt() ?? 0,
+    balls: (json['balls'] as num?)?.toInt() ?? 0,
+    strikeRate: (json['strikeRate'] as num?)?.toDouble() ?? 0,
+    onStrike: json['onStrike'] == true,
+  );
+
+  final String name;
+  final int runs;
+  final int balls;
+  final double strikeRate;
+  final bool onStrike;
+}
+
+/// The bowler of a live score.
+class LiveBowler {
+  const LiveBowler({
+    required this.name,
+    required this.overs,
+    required this.runs,
+    required this.wickets,
+    required this.economy,
+  });
+
+  factory LiveBowler.fromJson(Map<String, dynamic> json) => LiveBowler(
+    name: json['name']?.toString() ?? 'Player',
+    overs: json['overs']?.toString() ?? '0.0',
+    runs: (json['runs'] as num?)?.toInt() ?? 0,
+    wickets: (json['wickets'] as num?)?.toInt() ?? 0,
+    economy: (json['economy'] as num?)?.toDouble() ?? 0,
+  );
+
+  final String name;
+  final String overs;
+  final int runs;
+  final int wickets;
+  final double economy;
+}
+
+/// The newest ball of the innings, for the FOUR / SIX / OUT graphic.
+class LiveLastBall {
+  const LiveLastBall({
+    required this.id,
+    required this.number,
+    required this.kind,
+    this.batter = '',
+    this.dismissed = '',
+    this.how = '',
+    this.playerName = '',
+    this.playerRuns = 0,
+    this.playerBalls = 0,
+    this.playerFours = 0,
+    this.playerSixes = 0,
+    this.inningsFours = 0,
+    this.inningsSixes = 0,
+  });
+
+  factory LiveLastBall.fromJson(Map<String, dynamic> json) {
+    final player = json['player'];
+    final card = player is Map ? player : const {};
+    int number(Object? value) => (value as num?)?.toInt() ?? 0;
+    return LiveLastBall(
+      id: json['id']?.toString() ?? '',
+      number: number(json['number']),
+      kind: json['kind']?.toString() ?? 'ball',
+      batter: json['batter']?.toString() ?? '',
+      dismissed: json['dismissed']?.toString() ?? '',
+      how: json['how']?.toString() ?? '',
+      playerName: card['name']?.toString() ?? '',
+      playerRuns: number(card['runs']),
+      playerBalls: number(card['balls']),
+      playerFours: number(card['fours']),
+      playerSixes: number(card['sixes']),
+      inningsFours: number(json['inningsFours']),
+      inningsSixes: number(json['inningsSixes']),
+    );
+  }
+
+  final String id;
+
+  /// Balls bowled in the innings so far, this one included.
+  final int number;
+
+  /// four, six, wicket or ball.
+  final String kind;
+  final String batter;
+  final String dismissed;
+  final String how;
+  final String playerName;
+  final int playerRuns;
+  final int playerBalls;
+  final int playerFours;
+  final int playerSixes;
+  final int inningsFours;
+  final int inningsSixes;
+}
 
 class RemoteLive {
   const RemoteLive({
@@ -16,6 +126,16 @@ class RemoteLive {
     required this.wickets,
     required this.overs,
     required this.runRate,
+    this.battingTeam = '',
+    this.batters = const [],
+    this.bowler,
+    this.thisOver = const [],
+    this.runsNeeded,
+    this.ballsLeft = 0,
+    this.inningsNumber = 1,
+    this.lastBall,
+    this.battingShort = '',
+    this.bowlingShort = '',
   });
 
   final String matchId;
@@ -26,9 +146,74 @@ class RemoteLive {
   final int wickets;
   final String overs;
   final double runRate;
+  final String battingTeam;
+  final List<LiveBatter> batters;
+  final LiveBowler? bowler;
+
+  /// Every ball of this over, for example `4`, `W`, `wd`.
+  final List<String> thisOver;
+
+  /// Only while a target is chased.
+  final int? runsNeeded;
+  final int ballsLeft;
+
+  final int inningsNumber;
+  final LiveLastBall? lastBall;
+  final String battingShort;
+  final String bowlingShort;
 
   String get score => '$runs/$wickets';
   bool get aBatting => battingTeamId == teamA;
+
+  /// One live score as the server sends it (`/api/live` and `/api/live/:id`).
+  factory RemoteLive.fromView(Map<String, dynamic> m) {
+    Map<String, dynamic> map(Object? value) =>
+        value is Map<String, dynamic> ? value : const <String, dynamic>{};
+    final score = map(m['score']);
+    final runs = (score['runs'] as num?)?.toInt() ?? 0;
+    final target = (m['target'] as num?)?.toInt();
+    final balls =
+        ((m['overs'] as num?)?.toInt() ?? 0) * 6 -
+        ((score['legalBalls'] as num?)?.toInt() ?? 0);
+    List<Map<String, dynamic>> rows(Object? value) => [
+      if (value is List)
+        for (final row in value)
+          if (row is Map<String, dynamic>) row,
+    ];
+    final teams = [m['teamA'], m['teamB']].whereType<Map<String, dynamic>>();
+    final batting = teams
+        .where((team) => team['id'] == m['battingTeamId'])
+        .firstOrNull;
+    final bowling = teams
+        .where((team) => team['id'] != m['battingTeamId'])
+        .firstOrNull;
+    String short(Map<String, dynamic>? team) =>
+        (team?['shortName'] ?? team?['name'] ?? '').toString().toUpperCase();
+    final last = m['lastBall'];
+    return RemoteLive(
+      battingTeam: batting?['name']?.toString() ?? '',
+      batters: rows(m['batters']).map(LiveBatter.fromJson).toList(),
+      bowler: rows([m['bowler']]).map(LiveBowler.fromJson).firstOrNull,
+      thisOver: [
+        if (m['thisOver'] is List)
+          for (final ball in m['thisOver'] as List) ball.toString(),
+      ],
+      runsNeeded: target == null || target <= runs ? null : target - runs,
+      ballsLeft: balls < 0 ? 0 : balls,
+      matchId: m['matchId']?.toString() ?? '',
+      teamA: map(m['teamA'])['name']?.toString() ?? 'Team A',
+      teamB: map(m['teamB'])['name']?.toString() ?? 'Team B',
+      battingTeamId: m['battingTeamId']?.toString() ?? '',
+      runs: runs,
+      wickets: (score['wickets'] as num?)?.toInt() ?? 0,
+      overs: score['overs']?.toString() ?? '0.0',
+      runRate: (score['runRate'] as num?)?.toDouble() ?? 0,
+      inningsNumber: (m['inningsNumber'] as num?)?.toInt() ?? 1,
+      lastBall: last is Map<String, dynamic> ? LiveLastBall.fromJson(last) : null,
+      battingShort: short(batting),
+      bowlingShort: short(bowling),
+    );
+  }
 }
 
 class RemoteTicker {
@@ -147,9 +332,12 @@ class RemoteOfficial {
 }
 
 class ApiException implements Exception {
-  const ApiException(this.message);
+  const ApiException(this.message, {this.code = ''});
 
   final String message;
+
+  /// The server's name for the problem, e.g. `STREAM_CHANGED`.
+  final String code;
 
   @override
   String toString() => message;
@@ -161,6 +349,38 @@ class ApiClient {
   static String? _resolved;
   static DateTime? _failedAt;
 
+  /// Set at start-up: the signed-in person's token, and how to get a new one
+  /// when the server says it has expired.
+  static String Function() accessToken = () => '';
+  static Future<String?> Function(String stale)? renewToken;
+
+  /// Why the last overlay change was not allowed; null when it was, or when
+  /// the server could not be reached.
+  static String? refusal;
+
+  /// Sends a request as the signed-in person.
+  static Future<http.Response> authorized(
+    Future<http.Response> Function(Map<String, String> headers) send,
+  ) async {
+    Map<String, String> headers(String token) => {
+      'Content-Type': 'application/json',
+      if (token.isNotEmpty) 'Authorization': 'Bearer $token',
+    };
+    final token = accessToken();
+    final res = await send(headers(token));
+    if (res.statusCode != 401 || token.isEmpty) return res;
+    final fresh = await renewToken?.call(token) ?? '';
+    return fresh.isEmpty ? res : send(headers(fresh));
+  }
+
+  static bool _accepted(http.Response res) {
+    final ok = res.statusCode >= 200 && res.statusCode < 300;
+    refusal = res.statusCode == 401 || res.statusCode == 403
+        ? serverMessage(res.statusCode, _jsonMap(res.body)['error'])
+        : null;
+    return ok;
+  }
+
   static const _requestTimeout = Duration(seconds: 30);
   static const _cooldown = Duration(seconds: 10);
 
@@ -169,7 +389,9 @@ class ApiClient {
   Duration _probeTimeoutFor(String candidate) => candidate.startsWith('https')
       // Render's free tier can take close to a minute to wake up.
       ? const Duration(seconds: 75)
-      : const Duration(seconds: 2);
+      // Local backend via LAN/adb reverse can take ~2-3s on the first request
+      // (cold DB/TCP), so a 2s probe gave false "Cannot reach" errors.
+      : const Duration(seconds: 12);
 
   Future<String?> baseUrl({bool force = false}) async {
     if (!force) {
@@ -218,29 +440,30 @@ class ApiClient {
           .timeout(_requestTimeout);
       if (res.statusCode != 200) return const [];
       final list = jsonDecode(res.body) as List<dynamic>;
-      return list.map((raw) {
-        final m = raw as Map<String, dynamic>;
-        final score = (m['score'] ?? const {}) as Map<String, dynamic>;
-        return RemoteLive(
-          matchId: m['matchId'] as String,
-          teamA:
-              ((m['teamA'] ?? const {}) as Map<String, dynamic>)['name']
-                  as String? ??
-              'Team A',
-          teamB:
-              ((m['teamB'] ?? const {}) as Map<String, dynamic>)['name']
-                  as String? ??
-              'Team B',
-          battingTeamId: m['battingTeamId'] as String? ?? '',
-          runs: score['runs'] as int? ?? 0,
-          wickets: score['wickets'] as int? ?? 0,
-          overs: score['overs'] as String? ?? '0.0',
-          runRate: (score['runRate'] as num?)?.toDouble() ?? 0,
-        );
-      }).toList();
+      return [
+        for (final raw in list)
+          if (raw is Map<String, dynamic>) RemoteLive.fromView(raw),
+      ];
     } catch (_) {
       _markFailed();
       return const [];
+    }
+  }
+
+  /// One live match, quicker than the whole list: the server answers it from
+  /// the score it just sent out. Null when it is not live or not reachable.
+  Future<RemoteLive?> liveMatch(String matchId) async {
+    final base = await baseUrl();
+    if (base == null) return null;
+    try {
+      final res = await http
+          .get(Uri.parse('$base${ApiPaths.live}/${Uri.encodeComponent(matchId)}'))
+          .timeout(const Duration(seconds: 10));
+      if (res.statusCode != 200) return null;
+      final body = jsonDecode(res.body);
+      return body is Map<String, dynamic> ? RemoteLive.fromView(body) : null;
+    } catch (_) {
+      return null;
     }
   }
 
@@ -261,20 +484,20 @@ class ApiClient {
   }
 
   Future<bool> setMatchTicker(String matchId, String text) async {
+    refusal = null;
     final base = await baseUrl();
     if (base == null) return false;
     try {
-      final res = await http
-          .put(
-            Uri.parse('$base/api/matches/$matchId/ticker'),
-            headers: {
-              'Content-Type': 'application/json',
-              'x-sync-key': kSyncKey,
-            },
-            body: jsonEncode({'text': text}),
-          )
-          .timeout(const Duration(seconds: 12));
-      return res.statusCode >= 200 && res.statusCode < 300;
+      final res = await authorized(
+        (headers) => http
+            .put(
+              Uri.parse('$base/api/matches/$matchId/ticker'),
+              headers: headers,
+              body: jsonEncode({'text': text}),
+            )
+            .timeout(const Duration(seconds: 12)),
+      );
+      return _accepted(res);
     } catch (_) {
       return false;
     }
@@ -431,7 +654,7 @@ class ApiClient {
         );
       }
       throw ApiException(
-        body['error']?.toString() ?? 'Login failed (${res.statusCode})',
+        serverMessage(res.statusCode, body['error']),
       );
     } on ApiException {
       rethrow;
@@ -504,20 +727,19 @@ class ApiClient {
     final base = await baseUrl();
     if (base == null) return false;
     try {
-      final res = await http
-          .post(
-            Uri.parse('$base/api/matches/$matchId/officials'),
-            headers: {
-              'Content-Type': 'application/json',
-              'x-sync-key': kSyncKey,
-            },
-            body: jsonEncode({
-              'officials': officials,
-              'templateKey': templateKey,
-              'assigner': assigner,
-            }),
-          )
-          .timeout(_requestTimeout);
+      final res = await authorized(
+        (headers) => http
+            .post(
+              Uri.parse('$base/api/matches/$matchId/officials'),
+              headers: headers,
+              body: jsonEncode({
+                'officials': officials,
+                'templateKey': templateKey,
+                'assigner': assigner,
+              }),
+            )
+            .timeout(_requestTimeout),
+      );
       if (res.statusCode < 200 || res.statusCode >= 300) return false;
       final body = _jsonMap(res.body);
       final results = body['officials'];
@@ -574,97 +796,204 @@ class ApiClient {
     String action,
     Map<String, Object?> payload,
   ) async {
+    refusal = null;
     final base = await baseUrl();
     if (base == null) return false;
     try {
-      final res = await http
-          .post(
-            Uri.parse('$base/api/matches/$matchId/$action'),
-            headers: {
-              'Content-Type': 'application/json',
-              'x-sync-key': kSyncKey,
-            },
-            body: jsonEncode(payload),
-          )
-          .timeout(const Duration(seconds: 12));
-      return res.statusCode >= 200 && res.statusCode < 300;
+      final res = await authorized(
+        (headers) => http
+            .post(
+              Uri.parse('$base/api/matches/$matchId/$action'),
+              headers: headers,
+              body: jsonEncode(payload),
+            )
+            .timeout(const Duration(seconds: 12)),
+      );
+      return _accepted(res);
     } catch (_) {
       return false;
     }
   }
 
-  /// Save a full match snapshot (device is the source of truth while scoring).
-  /// Tries the resolved base first, then every https candidate — a sleeping
-  /// Render instance can take longer than a normal probe.
-  Future<bool> saveMatch(Map<String, dynamic> payload, {required String key}) =>
-      _post('/api/match', payload, key);
-
-  /// Upload teams/players so a freshly created team or match shows up on the
-  /// backend without waiting for the first ball.
-  Future<bool> saveCatalog(
-    Map<String, dynamic> payload, {
-    required String key,
-  }) => _post('/api/catalog', payload, key);
-
-  Future<bool> _post(
-    String path,
-    Map<String, dynamic> payload,
-    String key,
-  ) async {
-    final bases = <String>[];
-    final resolved = await baseUrl();
-    if (resolved != null) bases.add(resolved);
-    for (final candidate in kApiCandidates) {
-      if (candidate.startsWith('https') && !bases.contains(candidate))
-        bases.add(candidate);
+  /// Shows a ball on the overlay before its save is written. Saves nothing,
+  /// so the answer does not matter.
+  Future<void> previewMatch(Map<String, dynamic> payload) async {
+    final base = await baseUrl();
+    if (base == null) return;
+    try {
+      await authorized(
+        (headers) => http
+            .post(
+              Uri.parse('$base/api/match'),
+              headers: headers,
+              body: jsonEncode(payload),
+            )
+            .timeout(const Duration(seconds: 8)),
+      );
+    } catch (_) {
+      // Only the full save counts.
     }
-    if (bases.isEmpty) bases.addAll(kApiCandidates);
-
-    for (final base in bases) {
-      for (var attempt = 0; attempt < 2; attempt++) {
-        try {
-          final res = await http
-              .post(
-                Uri.parse('$base$path'),
-                headers: {
-                  'Content-Type': 'application/json',
-                  'x-sync-key': key,
-                },
-                body: jsonEncode(payload),
-              )
-              .timeout(const Duration(seconds: 60));
-          debugPrint('API POST $base$path -> ${res.statusCode}');
-          if (res.statusCode >= 200 && res.statusCode < 300) return true;
-        } catch (e) {
-          debugPrint('API POST $base$path failed: $e');
-          // retry once, then move to the next candidate
-        }
-      }
-    }
-    return false;
   }
 
-  Future<bool> deleteMatch(String matchId, {required String key}) =>
-      _delete('/api/match/$matchId', key);
-
-  Future<bool> _delete(String path, String key) async {
-    final base = await baseUrl();
-    final bases = <String>[
-      if (base != null) base,
-      ...kApiCandidates.where((b) => !b.contains(base ?? '')),
-    ];
-    for (final b in bases.toSet()) {
-      for (var attempt = 0; attempt < 2; attempt++) {
-        try {
-          final res = await http
-              .delete(Uri.parse('$b$path'), headers: {'x-sync-key': key})
-              .timeout(const Duration(seconds: 30));
-          if (res.statusCode >= 200 && res.statusCode < 300) return true;
-        } catch (_) {
-          // retry once
+  /// Save a full match snapshot (device is the source of truth while scoring).
+  Future<SaveResult> saveMatch(Map<String, dynamic> payload) async {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final base = await baseUrl();
+      if (base == null) return SaveResult.offline;
+      try {
+        final body = jsonEncode(payload);
+        final res = await authorized(
+          (headers) => http
+              .post(Uri.parse('$base/api/match'), headers: headers, body: body)
+              // A ball stuck for a minute held back every ball after it.
+              .timeout(const Duration(seconds: 20)),
+        );
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          return SaveResult.saved;
         }
+        final message = serverMessage(
+          res.statusCode,
+          _jsonMap(res.body)['error'],
+        );
+        if (const {403, 409, 410}.contains(res.statusCode)) {
+          return SaveResult(SaveState.stopped, message);
+        }
+        if (res.statusCode == 401) return SaveResult(SaveState.waiting, message);
+      } catch (error) {
+        debugPrint('API POST /api/match failed: $error');
       }
     }
-    return false;
+    return SaveResult.offline;
+  }
+
+  /// Asks to score a match on this phone.
+  Future<LockResult> lockMatch(
+    String matchId,
+    String deviceId, {
+    bool takeOver = false,
+  }) async {
+    final base = await baseUrl();
+    if (base == null) return const LockResult(ScoringLockState.offline);
+    try {
+      final res = await authorized(
+        (headers) => http
+            .post(
+              Uri.parse('$base/api/v1/matches/$matchId/lease'),
+              headers: headers,
+              body: jsonEncode({'deviceId': deviceId, 'takeOver': takeOver}),
+            )
+            .timeout(_requestTimeout),
+      );
+      final body = _jsonMap(res.body);
+      if (res.statusCode == 200) {
+        final lease = body['lease'];
+        return LockResult(
+          ScoringLockState.granted,
+          epoch: lease is Map ? (lease['epoch'] as num?)?.toInt() ?? 0 : 0,
+          resumed: body['resumed'] == true,
+        );
+      }
+      final error = body['error'];
+      final details = error is Map ? error['details'] : null;
+      final code = error is Map ? error['code'] : null;
+      return LockResult(
+        switch (res.statusCode) {
+          401 => ScoringLockState.signIn,
+          403 || 404 => ScoringLockState.denied,
+          409 when code == 'MATCH_FINISHED' => ScoringLockState.finished,
+          409 => ScoringLockState.held,
+          _ => ScoringLockState.offline,
+        },
+        message: res.statusCode == 401
+            ? 'Your session has expired. Please sign in again.'
+            : serverMessage(res.statusCode, error),
+        canTakeOver: details is Map && details['canTakeOver'] == true,
+      );
+    } catch (_) {
+      return const LockResult(ScoringLockState.offline);
+    }
+  }
+
+  /// Ids of the open matches the signed-in person may score, or null when the
+  /// server did not answer.
+  Future<Set<String>?> scorableMatches() async {
+    if (accessToken().isEmpty) return const <String>{};
+    final base = await baseUrl();
+    if (base == null) return null;
+    try {
+      final res = await authorized(
+        (headers) => http
+            .get(Uri.parse('$base/api/v1/me/scoring'), headers: headers)
+            .timeout(_requestTimeout),
+      );
+      final ids = _jsonMap(res.body)['matchIds'];
+      if (res.statusCode != 200 || ids is! List) return null;
+      return {for (final id in ids) id.toString()};
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static const _offline = ApiException(
+    'No connection. Please check your internet and try again.',
+  );
+
+  /// One call to /api/v1 as the signed-in person. Failures become an
+  /// [ApiException] with a message that can be shown as it is.
+  Future<Map<String, dynamic>> v1(
+    String method,
+    String path, [
+    Map<String, dynamic>? body,
+  ]) async {
+    if (accessToken().isEmpty) {
+      throw const ApiException('Please sign in to continue.');
+    }
+    final base = await baseUrl();
+    if (base == null) throw _offline;
+    final http.Response res;
+    try {
+      res = await authorized((headers) async {
+        final request = http.Request(method, Uri.parse('$base/api/v1$path'))
+          ..headers.addAll(headers);
+        if (body != null) request.body = jsonEncode(body);
+        return http.Response.fromStream(
+          await request.send().timeout(_requestTimeout),
+        );
+      });
+    } catch (_) {
+      throw _offline;
+    }
+    final json = _jsonMap(res.body);
+    if (res.statusCode >= 200 && res.statusCode < 300) return json;
+    throw ApiException(
+      res.statusCode == 401
+          ? 'Your session has expired. Please sign in again.'
+          : serverMessage(res.statusCode, json['error']),
+      code: _jsonMap(jsonEncode(json['error']))['code']?.toString() ?? '',
+    );
+  }
+
+  Future<bool> deleteMatch(String matchId) async {
+    final base = await baseUrl();
+    if (base == null) return false;
+    try {
+      final res = await authorized(
+        (headers) => http
+            .delete(Uri.parse('$base/api/match/$matchId'), headers: headers)
+            .timeout(_requestTimeout),
+      );
+      if (res.statusCode == 403) {
+        throw const ApiException(
+          'Only the person who created this match, or the tournament '
+          'organiser, can delete it.',
+          code: 'NOT_ALLOWED',
+        );
+      }
+      return res.statusCode >= 200 && res.statusCode < 300;
+    } on ApiException {
+      rethrow;
+    } catch (_) {
+      return false;
+    }
   }
 }

@@ -90,6 +90,9 @@ export function publicTournament(row, { matchCount } = {}) {
       row.registration_state === 'open',
     capacity: Number(row.capacity || 0),
     rulesVersion: Number(row.rules_version || 1),
+    squadLockAt: row.squad_lock_at != null ? Number(row.squad_lock_at) : null,
+    registrationClosesAt:
+      row.registration_closes_at != null ? Number(row.registration_closes_at) : null,
     createdAt: num(row.created_at),
   };
   if (matchCount !== undefined) out.matchCount = Number(matchCount || 0);

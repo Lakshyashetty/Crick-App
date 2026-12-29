@@ -66,9 +66,12 @@ class _CommunityScreenState extends State<CommunityScreen> {
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
-      builder: (_) => ComposeSheet(
-        kind: isLooking ? PostKind.looking : PostKind.community,
-        author: author,
+      builder: (_) => SafeArea(
+        top: false,
+        child: ComposeSheet(
+          kind: isLooking ? PostKind.looking : PostKind.community,
+          author: author,
+        ),
       ),
     );
     if (result != null) {
@@ -141,6 +144,7 @@ class _CommunityScreenState extends State<CommunityScreen> {
               ],
             ),
       floatingActionButton: FloatingActionButton.extended(
+        heroTag: null,
         onPressed: _compose,
         backgroundColor: fabColor,
         foregroundColor: fabInk,
@@ -534,72 +538,72 @@ class ComposeSheetState extends State<ComposeSheet> {
     final valid = _title.text.trim().isNotEmpty && _body.text.trim().isNotEmpty;
     return Padding(
       padding: EdgeInsets.only(
-        left: 20,
-        right: 20,
-        top: 4,
-        bottom: MediaQuery.of(context).viewInsets.bottom + 20,
+        bottom: MediaQuery.of(context).viewInsets.bottom,
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
-            isLooking ? 'Looking for' : 'New post',
-            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-          ),
-          const SizedBox(height: 14),
-          if (isLooking) ...[
-            Wrap(
-              spacing: 8,
-              children: LookingTag.values
-                  .map(
-                    (t) => ChoiceChip(
-                      label: Text(t.name),
-                      selected: _tag == t,
-                      onSelected: (_) => setState(() => _tag = t),
-                    ),
-                  )
-                  .toList(),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              isLooking ? 'Looking for' : 'New post',
+              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 14),
+            if (isLooking) ...[
+              Wrap(
+                spacing: 8,
+                children: LookingTag.values
+                    .map(
+                      (t) => ChoiceChip(
+                        label: Text(t.name),
+                        selected: _tag == t,
+                        onSelected: (_) => setState(() => _tag = t),
+                      ),
+                    )
+                    .toList(),
+              ),
+              const SizedBox(height: 12),
+            ],
+            TextField(
+              controller: _title,
+              decoration: InputDecoration(
+                labelText: isLooking ? 'Headline' : 'Title',
+              ),
+              textCapitalization: TextCapitalization.sentences,
+              onChanged: (_) => setState(() {}),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _body,
+              maxLines: 4,
+              decoration: InputDecoration(
+                labelText: 'Details',
+                alignLabelWithHint: true,
+              ),
+              textCapitalization: TextCapitalization.sentences,
+              onChanged: (_) => setState(() {}),
+            ),
+            const SizedBox(height: 16),
+            FilledButton(
+              onPressed: valid
+                  ? () => Navigator.of(context).pop(
+                      SocialPost(
+                        id: _uuid.v4(),
+                        kind: widget.kind,
+                        author: widget.author,
+                        title: _title.text.trim(),
+                        body: _body.text.trim(),
+                        tag: isLooking ? _tag : null,
+                        createdAt: DateTime.now(),
+                      ),
+                    )
+                  : null,
+              child: Text(isLooking ? 'Post request' : 'Share post'),
+            ),
           ],
-          TextField(
-            controller: _title,
-            decoration: InputDecoration(
-              labelText: isLooking ? 'Headline' : 'Title',
-            ),
-            textCapitalization: TextCapitalization.sentences,
-            onChanged: (_) => setState(() {}),
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _body,
-            maxLines: 4,
-            decoration: InputDecoration(
-              labelText: 'Details',
-              alignLabelWithHint: true,
-            ),
-            textCapitalization: TextCapitalization.sentences,
-            onChanged: (_) => setState(() {}),
-          ),
-          const SizedBox(height: 16),
-          FilledButton(
-            onPressed: valid
-                ? () => Navigator.of(context).pop(
-                    SocialPost(
-                      id: _uuid.v4(),
-                      kind: widget.kind,
-                      author: widget.author,
-                      title: _title.text.trim(),
-                      body: _body.text.trim(),
-                      tag: isLooking ? _tag : null,
-                      createdAt: DateTime.now(),
-                    ),
-                  )
-                : null,
-            child: Text(isLooking ? 'Post request' : 'Share post'),
-          ),
-        ],
+        ),
       ),
     );
   }

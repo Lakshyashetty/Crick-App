@@ -1,66 +1,27 @@
 import 'package:flutter/material.dart';
 
 import 'app.dart';
+import 'data/api_client.dart';
+import 'data/discovery_api.dart';
 import 'data/match_api.dart';
 import 'data/repository.dart';
 import 'state/app_state.dart';
+import 'ui/friendly_error_view.dart';
 import 'ui/theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  // Never show a bare black frame when a widget throws: surface the error on
-  // screen so it can be reported instead of looking like a dead app.
-  ErrorWidget.builder = (details) {
-    return Material(
-      color: AppTheme.bg,
-      child: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: ListView(
-            children: [
-              const Row(
-                children: [
-                  Icon(Icons.error_outline_rounded, color: AppTheme.error),
-                  SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'This screen hit an error',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w800,
-                        color: AppTheme.onSurface,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              SelectableText(
-                details.exceptionAsString(),
-                style: const TextStyle(
-                  fontSize: 11,
-                  height: 1.4,
-                  color: AppTheme.error,
-                ),
-              ),
-              const SizedBox(height: 10),
-              SelectableText(
-                details.stack?.toString() ?? '',
-                style: TextStyle(
-                  fontSize: 9,
-                  height: 1.35,
-                  color: AppTheme.onSurfaceVariant.withValues(alpha: 0.8),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  };
+  // The user gets a short, calm message. The details stay in the console,
+  // where Flutter has already logged them.
+  ErrorWidget.builder = (_) => const FriendlyErrorView();
   final repository = CricketRepository();
   final state = AppState(repository);
+  DiscoveryApi.renewToken = state.renewAccessToken;
+  CricketRepository.account = () => state.userId;
+  ApiClient.accessToken = () => state.session?.token ?? '';
+  ApiClient.renewToken = state.renewAccessToken;
   await state.load();
+  await repository.loadUnsaved();
   runApp(Bootstrap(repository: repository, state: state));
 }
 
@@ -90,9 +51,7 @@ class _BootstrapState extends State<Bootstrap> {
       _offline = false;
     });
     final ok = await widget.repository.refresh();
-    if (ok) {
-      MatchApi(widget.repository).bootstrap();
-    }
+    if (ok) MatchApi(widget.repository).pushWaiting();
     if (!mounted) return;
     setState(() {
       _checking = false;

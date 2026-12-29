@@ -1,24 +1,30 @@
 import 'package:flutter/material.dart';
 
 import '../data/tournament_api.dart';
+import '../data/v1_auth_retry.dart';
 import '../state/app_state.dart';
+import 'open_link_dialog.dart';
+import 'public_tournament_screen.dart';
 import 'theme.dart';
 import 'tournament_detail_screen.dart';
 import 'tournament_form_screen.dart';
 import 'widgets.dart';
 
 class TournamentsScreen extends StatefulWidget {
-  const TournamentsScreen({super.key});
+  const TournamentsScreen({super.key, this.api});
+
+  final TournamentApi? api;
 
   @override
   State<TournamentsScreen> createState() => _TournamentsScreenState();
 }
 
 class _TournamentsScreenState extends State<TournamentsScreen> {
-  final _api = TournamentApi();
+  late final TournamentApi _api = widget.api ?? TournamentApi();
   List<Tournament> _items = [];
+  List<Tournament> _takingEntries = [];
   bool _loading = true;
-  bool _started = false;
+  bool _onTop = false;
   String? _error;
 
   String? get _token => AppScope.of(context).session?.token;
@@ -26,13 +32,15 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!_started) {
-      _started = true;
-      _load();
-    }
+    // Also when the person comes back, for example after an invitation that
+    // was opened from a link.
+    final onTop = ModalRoute.isCurrentOf(context) ?? true;
+    if (onTop && !_onTop) _load();
+    _onTop = onTop;
   }
 
   Future<void> _load() async {
+    _loadOpen();
     final token = _token;
     if (token == null) {
       setState(() {
@@ -42,7 +50,10 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
       return;
     }
     try {
-      final items = await _api.list(token);
+      final items = await withV1AuthRetry(
+        AppScope.of(context),
+        (t) => _api.list(t),
+      );
       if (!mounted) return;
       setState(() {
         _items = items;
@@ -60,10 +71,26 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
     }
   }
 
+  /// Other organisers' tournaments a captain can enter. The page works without
+  /// this list, so a failure is not shown.
+  Future<void> _loadOpen() async {
+    try {
+      final items = await _api.openForEntries();
+      if (mounted) setState(() => _takingEntries = items);
+    } catch (_) {}
+  }
+
+  Future<void> _enter(Tournament tournament) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => PublicTournamentScreen(tournamentId: tournament.id),
+      ),
+    );
+  }
+
   Future<void> _create() async {
     await Navigator.of(context)
         .push(MaterialPageRoute(builder: (_) => const TournamentFormScreen()));
-    if (mounted) _load();
   }
 
   Future<void> _open(Tournament tournament) async {
@@ -72,12 +99,15 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
         builder: (_) => TournamentDetailScreen(tournament: tournament),
       ),
     );
-    if (mounted) _load();
   }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    // The user's own tournaments are listed once, under "Your tournaments".
+    final takingEntries = _takingEntries
+        .where((open) => !_items.any((mine) => mine.id == open.id))
+        .toList();
     return Scaffold(
       appBar: AppBar(
         title: const Text('Tournaments'),
@@ -176,7 +206,30 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
                         ],
                       ),
                     ),
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 6),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton.icon(
+                        onPressed: () => openSharedLink(context),
+                        icon: const Icon(Icons.link_rounded, size: 18),
+                        label: const Text('Have a link? Open it here'),
+                      ),
+                    ),
+                    if (takingEntries.isNotEmpty) ...[
+                      const SizedBox(height: 6),
+                      const SectionHeader(title: 'Open for team entries'),
+                      const SizedBox(height: 4),
+                      for (final tournament in takingEntries)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 10),
+                          child: _tournamentCard(
+                            scheme,
+                            tournament,
+                            onTap: () => _enter(tournament),
+                          ),
+                        ),
+                    ],
+                    const SizedBox(height: 10),
                     if (_items.isEmpty)
                       EmptyState(
                         icon: Icons.emoji_events_outlined,
@@ -206,13 +259,17 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
     );
   }
 
-  Widget _tournamentCard(ColorScheme scheme, Tournament tournament) {
+  Widget _tournamentCard(
+    ColorScheme scheme,
+    Tournament tournament, {
+    VoidCallback? onTap,
+  }) {
     return Material(
       color: scheme.surfaceContainer,
       borderRadius: BorderRadius.circular(16),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
-        onTap: () => _open(tournament),
+        onTap: onTap ?? () => _open(tournament),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -291,6 +348,23 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
                       Pill(
                         text: '${tournament.matchCount} MATCHES',
                         color: AppColors.teal,
+                      ),
+                      const SizedBox(height: 4),
+                      Pill(
+                        text: tournament.isDraft
+                            ? 'DRAFT'
+                            : tournament.isCancelled
+                            ? 'CANCELLED'
+                            : tournament.isCompleted
+                            ? 'COMPLETED'
+                            : tournament.registrationOpen
+                            ? 'REG OPEN'
+                            : 'PUBLISHED',
+                        color: tournament.isDraft
+                            ? AppColors.grey
+                            : tournament.isCancelled
+                            ? AppColors.red
+                            : AppColors.green,
                       ),
                       if (tournament.category.isNotEmpty) ...[
                         const SizedBox(height: 4),

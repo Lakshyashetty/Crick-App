@@ -1,3 +1,4 @@
+import { playersPending } from './registrationWaitlist.js';
 import { randomBytes } from 'node:crypto';
 import express from 'express';
 import rateLimit from 'express-rate-limit';
@@ -81,6 +82,7 @@ export function createAdminRouter({
   providerManager,
   queue,
   otpService,
+  waitlist = null,
 }) {
   if (!store) throw new Error('createAdminRouter requires a store');
   if (!providerManager || !queue || !otpService) {
@@ -1004,6 +1006,7 @@ export function createAdminRouter({
           });
         }
         if (approved.error === 'REGISTRATION_NOT_FOUND') throw ApiError.notFound('Registration not found');
+        if (approved.error === 'PLAYERS_PENDING') throw playersPending(approved.missing);
         if (approved.error) {
           throw ApiError.conflict('NOT_REVIEWABLE', 'Only submitted or waitlisted registrations can be approved');
         }
@@ -1015,7 +1018,13 @@ export function createAdminRouter({
         ) {
           throw ApiError.conflict('NOT_REVIEWABLE', `Registration is already ${reg.status}`);
         }
-        updated = await store.setRegistrationStatus(reg.id, { status, note, timestamp });
+        updated = await store.setRegistrationStatus(reg.id, {
+          status,
+          note,
+          waitReason: status === 'rejected' ? '' : reg.status === 'waitlisted' ? null : 'organiser',
+          timestamp,
+        });
+        await waitlist?.promoteNext(t.id);
       }
       await audit(req, `admin.registration_${status}`, 'tournament', t.id, {
         registrationId: reg.id,

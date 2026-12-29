@@ -7,6 +7,7 @@ import 'floating_tab_bar.dart';
 import 'home_screen.dart';
 import 'public_tournament_screen.dart';
 import 'store_screen.dart';
+import 'tournament_collab_screens.dart';
 import 'watch_screen.dart';
 
 class HomeShell extends StatefulWidget {
@@ -45,10 +46,32 @@ class _HomeShellState extends State<HomeShell> {
     if (state == null) return;
     final route = state.pendingRoute;
     if (route == null) return;
+    final typedInvite = RegExp(
+      r'^/invite/(team|tournament)/([A-Za-z0-9_-]{1,128})$',
+    ).firstMatch(route);
+    final legacyInvite = RegExp(
+      r'^/invite/([A-Za-z0-9_-]{1,128})$',
+    ).firstMatch(route);
+    if (typedInvite != null || legacyInvite != null) {
+      final inviteType = typedInvite?.group(1) ?? 'legacy';
+      final inviteToken = typedInvite?.group(2) ?? legacyInvite!.group(1)!;
+      _openingPending = true;
+      state.consumePendingRoute();
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => TournamentInvitationAcceptScreen(
+            inviteToken: inviteToken,
+            inviteType: inviteType,
+          ),
+        ),
+      );
+      _openingPending = false;
+      return;
+    }
     final tournament = RegExp(r'^/t/([A-Za-z0-9_-]{1,64})$').firstMatch(route);
     if (tournament == null) {
-      // Other shared links (/p, /invite, /m) have no in-app destination yet;
-      // consume them so they do not loop.
+      // Other shared links (/p, /m) have no in-app destination yet; consume
+      // them so they do not loop.
       state.consumePendingRoute();
       return;
     }

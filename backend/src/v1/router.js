@@ -5,6 +5,7 @@ import bcrypt from 'bcryptjs';
 import {
   ApiError,
   asyncRoute,
+  clientId,
   errorHandler,
   hashIp,
   notFoundHandler,
@@ -14,16 +15,35 @@ import {
   validateInt,
   validateString,
 } from './http.js';
+import {
+  emailTaken,
+  isDefaultUsername,
+  isPlaceholderEmail,
+  isValidUsername,
+  rethrowIdentityConflict,
+  suggestUsername,
+  usernameTaken,
+  validateEmail,
+} from './identity.js';
 import { createSessionService } from './sessions.js';
 import { publicMatch, publicPlayer, publicTeam, publicTournament, managerTeam, managerTournament, publicSession, selfUser } from './projections.js';
 import { isAdmin } from './policy.js';
+import { teamStaffRole } from './teamAccess.js';
 import { registerTeamAndTournamentRoutes } from './teamRoutes.js';
+import { registerTournamentCollabRoutes } from './tournamentCollabRoutes.js';
 import { registerFixtureRoutes } from './fixtureRoutes.js';
 import { registerScoringRoutes } from './scoringRoutes.js';
 import { registerPhase8Routes } from './officialsRoutes.js';
 import { createOutboxService } from './outbox.js';
+import { createRegistrationWaitlist } from './registrationWaitlist.js';
+import { registerGroundRoutes } from './grounds.js';
 import { registerBroadcastRoutes } from './broadcastRoutes.js';
 import { registerCommunityRoutes } from './communityRoutes.js';
+import { registerMatchStreamRoutes } from './matchStreamRoutes.js';
+import {
+  hasTournamentPermission,
+  resolveTournamentAccess,
+} from './tournamentAccess.js';
 import { createOtpService } from './otp.js';
 import { createJobQueue } from './queue.js';
 import { createAdminRouter } from './admin.js';
@@ -75,6 +95,7 @@ export function createV1Router({
   otpService = null,
   otpRandomInt = undefined,
   onScoreCommitted = null,
+  onPointsChanged = null,
 } = {}) {
   if (!store) throw new Error('createV1Router requires a store');
   const router = express.Router();
@@ -91,6 +112,14 @@ export function createV1Router({
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     handler: (_req, _res, next) => next(ApiError.tooMany('Too many authentication attempts')),
+  });
+  // Separate from authLimiter: checking while typing must not use up OTP tries.
+  const usernameLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 120,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    handler: (_req, _res, next) => next(ApiError.tooMany('Please wait a moment and try again')),
   });
 
   router.use(requestIdMiddleware);
@@ -160,17 +189,7 @@ export function createV1Router({
     return { ...result, replayed: false };
   }
 
-  /** Team staff = admin, team owner or active owner/captain/manager membership. */
-  async function teamManagerRole(user, team) {
-    if (!user?.sub || !team) return null;
-    if (isAdmin(user)) return 'admin';
-    if (team.owner_user_id && team.owner_user_id === user.sub) return 'owner';
-    const membership = await store.findActiveTeamMembership(team.id, user.sub);
-    if (membership && ['owner', 'captain', 'manager'].includes(membership.role)) {
-      return membership.role;
-    }
-    return null;
-  }
+  const teamManagerRole = (user, team) => teamStaffRole({ store, user, team });
 
   const canManageTournamentRow = (user, row) =>
     Boolean(row) &&
@@ -179,16 +198,40 @@ export function createV1Router({
       (row.created_by && row.created_by === user.sub));
 
   const outbox = createOutboxService({ store, now, whatsappQueue: jobs });
+  const waitlist = createRegistrationWaitlist({
+    store,
+    outbox,
+    now,
+    secret,
+    publicBase: String(env.PUBLIC_BASE_URL || 'https://ticker.acticossportsandevents.com').replace(/\/+$/, ''),
+  });
+  // index.js runs waitlist.sweep() every minute once the database is ready.
+  router.waitlist = waitlist;
 
   registerTeamAndTournamentRoutes(router, {
     store,
     requireAuth: sessions.requireAuth,
+    optionalAuth: sessions.optionalAuth,
     audit,
     now,
     secret,
     env,
     outbox,
+    waitlist,
   });
+
+  registerTournamentCollabRoutes(router, {
+    store,
+    requireAuth: sessions.requireAuth,
+    optionalAuth: sessions.optionalAuth,
+    audit,
+    now,
+    env,
+    outbox,
+    waitlist,
+  });
+
+  registerGroundRoutes(router, { store, requireAuth: sessions.requireAuth, audit, now });
 
   registerFixtureRoutes(router, {
     store,
@@ -196,6 +239,7 @@ export function createV1Router({
     audit,
     now,
     outbox,
+    onPointsChanged,
   });
 
   registerScoringRoutes(router, {
@@ -224,6 +268,14 @@ export function createV1Router({
     now,
     env,
     secret,
+  });
+
+  registerMatchStreamRoutes(router, {
+    store,
+    requireAuth: sessions.requireAuth,
+    optionalAuth: sessions.optionalAuth,
+    audit,
+    now,
   });
 
   registerCommunityRoutes(router, {
@@ -278,7 +330,9 @@ export function createV1Router({
     authLimiter,
     asyncRoute(async (req, res) => {
       const tokens = await sessions.rotate(req.body?.refreshToken);
-      res.json(tokens);
+      const { sub } = sessions.verifyAccessToken(tokens.accessToken);
+      const user = await store.findUserById(sub);
+      res.json({ ...tokens, user: selfUser(user) });
     }),
   );
 
@@ -368,6 +422,30 @@ export function createV1Router({
     }),
   );
 
+  /** Live "is this username free?" check, with a free alternative when it is not. */
+  router.get(
+    '/auth/username-check',
+    usernameLimiter,
+    sessions.optionalAuth,
+    asyncRoute(async (req, res) => {
+      const username = String(req.query.username || '').trim().toLowerCase();
+      if (!isValidUsername(username)) {
+        throw ApiError.validation(
+          'Username must be 3-24 characters: lowercase letters, numbers or underscore',
+          { field: 'username' },
+        );
+      }
+      const owner = await store.findUserByUsername(username);
+      const available = !owner || owner.id === req.user?.sub;
+      const seed = String(req.query.name || '').trim().slice(0, 80) || username;
+      res.json({
+        username,
+        available,
+        suggestion: available ? null : await suggestUsername(store, seed),
+      });
+    }),
+  );
+
   router.post(
     '/auth/onboarding',
     sessions.requireAuth,
@@ -381,24 +459,41 @@ export function createV1Router({
       let username = body.username
         ? validateString(body.username, 'username', { min: 3, max: 24 }).toLowerCase()
         : String(user.username || '').toLowerCase();
-      if (!/^[a-z0-9_]{3,24}$/.test(username)) {
+      if (body.username && !isValidUsername(username)) {
+        throw ApiError.validation(
+          'Username must be 3-24 characters: lowercase letters, numbers or underscore',
+          { field: 'username' },
+        );
+      }
+      if (!body.username && isDefaultUsername(username)) {
+        username = (await suggestUsername(store, name)) || username;
+      }
+      if (!isValidUsername(username)) {
         username = `user_${String(user.id).replace(/[^a-z0-9]/gi, '').slice(-8).toLowerCase()}`;
       }
+      // Email is mandatory, but an account that already has one may keep it.
+      const email =
+        body.email || isPlaceholderEmail(user.email) ? validateEmail(body.email) : undefined;
       const termsVersion = validateString(body.termsVersion ?? 'v1', 'termsVersion', { min: 1, max: 24 });
       if (username !== String(user.username || '').toLowerCase()) {
         const taken = await store.findUserByUsername(username);
         if (taken && taken.id !== user.id) {
-          throw ApiError.conflict('USERNAME_TAKEN', 'That username is already taken');
+          throw usernameTaken(await suggestUsername(store, name));
         }
+      }
+      if (email && email !== String(user.email || '').toLowerCase()) {
+        const taken = await store.findUserByEmail(email);
+        if (taken && taken.id !== user.id) throw emailTaken();
       }
       const timestamp = now();
       const updated = await store.updateUser(user.id, {
         name,
         username,
+        email,
         termsVersion,
         termsAcceptedAt: timestamp,
         onboardingCompletedAt: timestamp,
-      });
+      }).catch(rethrowIdentityConflict);
       await audit(req, 'user.onboarded', 'user', user.id, { termsVersion });
       res.json({ user: selfUser(updated) });
     }),
@@ -417,6 +512,7 @@ export function createV1Router({
       providerManager: providers,
       queue: jobs,
       otpService: otp,
+      waitlist,
     }),
   );
 
@@ -527,6 +623,7 @@ export function createV1Router({
           }
           return username;
         },
+        email: validateEmail,
         bio: optionalText('bio', 300),
         city: optionalText('city', 80),
         avatarUrl: (v) => {
@@ -542,13 +639,17 @@ export function createV1Router({
       if (fields.username && fields.username !== String(user.username || '').toLowerCase()) {
         const taken = await store.findUserByUsername(fields.username);
         if (taken && taken.id !== user.id) {
-          throw ApiError.conflict('USERNAME_TAKEN', 'That username is already taken');
+          throw usernameTaken(await suggestUsername(store, fields.name || user.name));
         }
+      }
+      if (fields.email && fields.email !== String(user.email || '').toLowerCase()) {
+        const taken = await store.findUserByEmail(fields.email);
+        if (taken && taken.id !== user.id) throw emailTaken();
       }
       if (!Object.keys(fields).length) {
         return res.json({ user: selfUser(user) });
       }
-      const updated = await store.updateUser(user.id, fields);
+      const updated = await store.updateUser(user.id, fields).catch(rethrowIdentityConflict);
       await audit(req, 'user.updated', 'user', user.id, { fields: Object.keys(fields) });
       res.json({ user: selfUser(updated) });
     }),
@@ -609,11 +710,18 @@ export function createV1Router({
       const body = req.body || {};
       const name = validateString(body.name, 'name', { min: 2, max: 60 });
       let shortName = body.shortName
-        ? validateString(body.shortName, 'shortName', { min: 2, max: 6 }).toUpperCase()
+        ? validateString(body.shortName, 'shortName', { min: 1, max: 6 }).toUpperCase()
         : name.replace(/[^A-Za-z0-9]/g, '').slice(0, 3).toUpperCase().padEnd(3, 'X');
       const color = validateInt(body.color ?? 0x0b6b3a, 'color', { min: 0, max: 0xffffffff });
+      // The app names a new team itself, so a repeated request cannot add it twice.
+      const id = body.id === undefined ? `t_${randomBytes(8).toString('hex')}` : clientId(body.id);
+      const known = body.id === undefined ? null : await store.getTeam(id);
+      if (known) {
+        if (known.owner_user_id !== req.user.sub) throw ApiError.conflict('ID_IN_USE', 'Please try again.');
+        return res.json({ team: managerTeam(known) });
+      }
       const teamRow = {
-        id: `t_${randomBytes(8).toString('hex')}`,
+        id,
         name,
         short_name: shortName,
         color,
@@ -659,11 +767,11 @@ export function createV1Router({
       const team = await store.getTeam(String(req.params.id));
       if (!team) throw ApiError.notFound('Team not found');
       if (!(await teamManagerRole(req.user, team))) {
-        throw ApiError.forbidden('Only team staff can change this team');
+        throw ApiError.forbidden('Only the owner, captain or manager can change this team.');
       }
       const fields = buildUpdates(req.body || {}, {
         name: (v) => validateString(v, 'name', { min: 2, max: 60 }),
-        shortName: (v) => validateString(v, 'shortName', { min: 2, max: 6 }).toUpperCase(),
+        shortName: (v) => validateString(v, 'shortName', { min: 1, max: 6 }).toUpperCase(),
         color: (v) => validateInt(v, 'color', { min: 0, max: 0xffffffff }),
       });
       if (!Object.keys(fields).length) return res.json({ team: managerTeam(team) });
@@ -679,8 +787,14 @@ export function createV1Router({
     asyncRoute(async (req, res) => {
       const team = await store.getTeam(String(req.params.id));
       if (!team) throw ApiError.notFound('Team not found');
-      if (!(await teamManagerRole(req.user, team))) {
-        throw ApiError.forbidden('Only team staff can delete this team');
+      if (!['admin', 'owner'].includes(await teamManagerRole(req.user, team))) {
+        throw ApiError.forbidden('Only the owner can delete this team.');
+      }
+      if (await store.teamInUse(team.id)) {
+        throw ApiError.conflict(
+          'TEAM_IN_USE',
+          'This team has played matches or entered a tournament, so it cannot be deleted.',
+        );
       }
       await store.deleteTeam(team.id);
       await audit(req, 'team.deleted', 'team', team.id);
@@ -705,16 +819,22 @@ export function createV1Router({
 
   router.get(
     '/tournaments/:id',
+    sessions.optionalAuth,
     asyncRoute(async (req, res) => {
       const row = await store.getTournament(String(req.params.id));
-      if (!row || (row.state || 'published') === 'draft') {
+      if (!row) throw ApiError.notFound('Tournament not found');
+      const access = await resolveTournamentAccess({ store, user: req.user, tournament: row });
+      if ((row.state || 'published') === 'draft' && !access.owner && !(access.member && access.role !== 'viewer')) {
         throw ApiError.notFound('Tournament not found');
       }
       const capacity = Number(row.capacity || 0) || Number(row.team_target || 0) || 0;
       const approvedCount = await store.countApprovedRegistrations(row.id);
       res.json({
         tournament: {
-          ...publicTournament(row),
+          // Contact details only for people who manage this tournament.
+          ...(hasTournamentPermission(access, 'manage_tournament')
+            ? managerTournament(row)
+            : publicTournament(row)),
           approvedCount,
           slotsLeft: capacity > 0 ? Math.max(0, capacity - approvedCount) : null,
         },
@@ -728,8 +848,9 @@ export function createV1Router({
     asyncRoute(async (req, res) => {
       const row = await store.getTournament(String(req.params.id));
       if (!row) throw ApiError.notFound('Tournament not found');
-      if (!canManageTournamentRow(req.user, row)) {
-        throw ApiError.forbidden('Only the tournament organiser can change this tournament');
+      const access = await resolveTournamentAccess({ store, user: req.user, tournament: row });
+      if (!hasTournamentPermission(access, 'manage_tournament')) {
+        throw ApiError.forbidden('Only the tournament owner can change these settings');
       }
       const optional = (field, max) => (v) => validateString(v, field, { min: 1, max });
       const optionalText = (field, max) => (v) => (v === '' || v == null ? '' : validateString(v, field, { min: 1, max }));
@@ -759,12 +880,59 @@ export function createV1Router({
         groups: jsonValue(Array.isArray, 'groups'),
         sponsors: jsonValue(Array.isArray, 'sponsors'),
         heroes: jsonValue((v) => v && typeof v === 'object' && !Array.isArray(v), 'heroes'),
+        matchTypes: (v) => {
+          if (!Array.isArray(v)) throw ApiError.validation('matchTypes must be an array', { field: 'matchTypes' });
+          return [...new Set(v.map((item) => validateString(String(item), 'matchTypes', { min: 1, max: 40 })))].slice(0, 8);
+        },
+        squadLockAt: optionalDate('squadLockAt'),
+        registrationClosesAt: (v) => {
+          const next = optionalDate('registrationClosesAt')(v);
+          if (next && next !== Number(row.registration_closes_at) && next <= now()) {
+            throw ApiError.validation('Choose a last date in the future', { field: 'registrationClosesAt' });
+          }
+          return next || null;
+        },
+        state: (v) => {
+          const next = String(v).trim().toLowerCase();
+          const allowed = {
+            draft: ['published', 'cancelled'],
+            published: ['in_progress', 'completed', 'cancelled'],
+            in_progress: ['completed', 'cancelled'],
+            completed: [],
+            cancelled: [],
+          };
+          const current = row.state || 'published';
+          if (next === current) return next;
+          if (!['draft', 'published', 'in_progress', 'completed', 'cancelled'].includes(next) || !(allowed[current] || []).includes(next)) {
+            throw ApiError.conflict('INVALID_STATE', `Cannot move tournament from ${current} to ${next}`, {
+              from: current,
+              to: next,
+            });
+          }
+          return next;
+        },
+        registrationState: (v) => {
+          const next = String(v).trim().toLowerCase();
+          if (!['closed', 'open', 'paused'].includes(next)) {
+            throw ApiError.validation('registrationState must be closed, open or paused', { field: 'registrationState' });
+          }
+          if (next === 'open' && !['published', 'in_progress'].includes(
+            req.body?.state !== undefined ? String(req.body.state).toLowerCase() : row.state,
+          )) {
+            throw ApiError.conflict('TOURNAMENT_NOT_PUBLISHED', 'Publish the tournament before opening registration');
+          }
+          return next;
+        },
       });
       if (!Object.keys(fields).length) return res.json({ tournament: managerTournament(row) });
       const updated = await store.updateTournament(row.id, fields);
       await audit(req, 'tournament.updated', 'tournament', row.id, {
         fields: Object.keys(fields),
       });
+      // More slots may have been added: ready teams move up straight away.
+      if (fields.capacity !== undefined || fields.teamTarget !== undefined) {
+        await waitlist.promoteNext(row.id);
+      }
       res.json({ tournament: managerTournament(updated) });
     }),
   );
@@ -775,8 +943,9 @@ export function createV1Router({
     asyncRoute(async (req, res) => {
       const row = await store.getTournament(String(req.params.id));
       if (!row) throw ApiError.notFound('Tournament not found');
-      if (!canManageTournamentRow(req.user, row)) {
-        throw ApiError.forbidden('Only the tournament organiser can delete this tournament');
+      const access = await resolveTournamentAccess({ store, user: req.user, tournament: row });
+      if (!hasTournamentPermission(access, 'manage_tournament')) {
+        throw ApiError.forbidden('Only the tournament owner can delete this tournament');
       }
       await store.deleteTournament(row.id);
       await audit(req, 'tournament.deleted', 'tournament', row.id);

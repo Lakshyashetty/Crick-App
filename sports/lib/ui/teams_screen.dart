@@ -1,10 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:uuid/uuid.dart';
 
+import '../data/friendly_error.dart';
 import '../data/models.dart';
+import '../data/team_access.dart';
 import '../state/app_state.dart';
+import 'contact_players_screen.dart';
+import 'open_link_dialog.dart';
 import 'skeletons.dart';
 import 'staggered.dart';
+import 'team_members_screen.dart';
+import 'theme.dart';
 import 'widgets.dart';
 
 const _uuid = Uuid();
@@ -19,20 +25,24 @@ class TeamsScreen extends StatefulWidget {
 class _TeamsScreenState extends State<TeamsScreen> {
   List<Team> _teams = [];
   Map<String, int> _playerCounts = {};
-  bool _started = false;
+  bool _onTop = false;
   bool _loading = true;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!_started) {
-      _started = true;
-      _load();
-    }
+    // Also when the person comes back, for example after an invitation.
+    final onTop = ModalRoute.isCurrentOf(context) ?? true;
+    if (onTop && !_onTop) _load();
+    _onTop = onTop;
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool fromServer = false}) async {
     final repo = AppScope.of(context).repository;
+    await Future.wait<void>([
+      TeamAccess.refresh(repo.client),
+      if (fromServer) repo.refresh(),
+    ]);
     final teams = await repo.getTeams();
     final players = await repo.getPlayers();
     final counts = <String, int>{};
@@ -47,14 +57,44 @@ class _TeamsScreenState extends State<TeamsScreen> {
     });
   }
 
-  Future<void> _open(Widget page) async {
-    await Navigator.of(context).push(MaterialPageRoute(builder: (_) => page));
-    if (mounted) _load();
+  void _open(Widget page) =>
+      Navigator.of(context).push(MaterialPageRoute(builder: (_) => page));
+
+  Widget _teamCard(Team team, int index) {
+    final scheme = Theme.of(context).colorScheme;
+    final count = _playerCounts[team.id] ?? 0;
+    final role = TeamAccess.roleOf(team.id);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: StaggeredEntrance(
+        index: index,
+        child: Card(
+          child: ListTile(
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 14,
+              vertical: 8,
+            ),
+            leading: TeamBadge(team: team, size: 46),
+            title: Text(
+              team.name,
+              style: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+            subtitle: Text(
+              '$count player${count == 1 ? '' : 's'}  ·  ${team.shortName}',
+              style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 12),
+            ),
+            trailing: role == null
+                ? const Icon(Icons.chevron_right)
+                : Pill(text: teamRoleLabel(role), color: AppColors.teal),
+            onTap: () => _open(TeamDetailScreen(team: team)),
+          ),
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
         title: const Text('Teams'),
@@ -68,61 +108,59 @@ class _TeamsScreenState extends State<TeamsScreen> {
       ),
       body: _loading
           ? const TeamListSkeleton()
-          : _teams.isEmpty
-          ? EmptyState(
+          : ValueListenableBuilder(
+              valueListenable: TeamAccess.roles,
+              builder: (context, _, _) => _list(),
+            ),
+      floatingActionButton: _teams.isEmpty
+          ? null
+          : FloatingActionButton.extended(
+              heroTag: null,
+              onPressed: () => _open(const TeamEditorScreen()),
+              icon: const Icon(Icons.add),
+              label: const Text('New team'),
+            ),
+    );
+  }
+
+  Widget _list() {
+    final mine = _teams.where((team) => TeamAccess.isMember(team.id)).toList();
+    final others = _teams.where((team) => !TeamAccess.isMember(team.id)).toList();
+    return RefreshIndicator(
+      onRefresh: () => _load(fromServer: true),
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 100),
+        children: [
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: () => openSharedLink(context),
+              icon: const Icon(Icons.link_rounded, size: 18),
+              label: const Text('Have a link? Open it here'),
+            ),
+          ),
+          const SizedBox(height: 4),
+          const SectionHeader(title: 'My teams'),
+          if (mine.isEmpty)
+            EmptyState(
               icon: Icons.groups_outlined,
               title: 'No teams yet',
-              body: 'A team holds your players. Create one for each side you play for.',
+              body: 'Create your own team, or ask your captain for an invitation link.',
               action: FilledButton.icon(
                 onPressed: () => _open(const TeamEditorScreen()),
                 icon: const Icon(Icons.add),
                 label: const Text('Create team'),
               ),
-            )
-          : RefreshIndicator(
-              onRefresh: _load,
-              child: ListView.separated(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 100),
-                itemCount: _teams.length,
-                separatorBuilder: (_, __) => const SizedBox(height: 10),
-                itemBuilder: (context, i) {
-                  final team = _teams[i];
-                  final count = _playerCounts[team.id] ?? 0;
-                  return StaggeredEntrance(
-                    index: i,
-                    child: Card(
-                      child: ListTile(
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 8,
-                        ),
-                        leading: TeamBadge(team: team, size: 46),
-                        title: Text(
-                          team.name,
-                          style: const TextStyle(fontWeight: FontWeight.w700),
-                        ),
-                        subtitle: Text(
-                          '$count player${count == 1 ? '' : 's'}  ·  ${team.shortName}',
-                          style: TextStyle(
-                            color: scheme.onSurfaceVariant,
-                            fontSize: 12,
-                          ),
-                        ),
-                        trailing: const Icon(Icons.chevron_right),
-                        onTap: () => _open(TeamDetailScreen(team: team)),
-                      ),
-                    ),
-                  );
-                },
-              ),
             ),
-      floatingActionButton: _teams.isEmpty
-          ? null
-          : FloatingActionButton.extended(
-              onPressed: () => _open(const TeamEditorScreen()),
-              icon: const Icon(Icons.add),
-              label: const Text('New team'),
-            ),
+          for (final (i, team) in mine.indexed) _teamCard(team, i),
+          if (others.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            const SectionHeader(title: 'Other teams'),
+            for (final (i, team) in others.indexed) _teamCard(team, mine.length + i),
+          ],
+        ],
+      ),
     );
   }
 }
@@ -159,7 +197,7 @@ class _TeamEditorScreenState extends State<TeamEditorScreen> {
 
   Future<void> _save() async {
     final name = _name.text.trim();
-    if (name.isEmpty) return;
+    if (name.length < 2) return;
     setState(() => _saving = true);
     final team = Team(
       id: widget.team?.id ?? _uuid.v4(),
@@ -179,7 +217,7 @@ class _TeamEditorScreenState extends State<TeamEditorScreen> {
       if (!mounted) return;
       setState(() => _saving = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(err.toString().replaceFirst('Exception: ', ''))),
+        SnackBar(content: Text(friendlyError(err))),
       );
     }
   }
@@ -238,7 +276,7 @@ class _TeamEditorScreenState extends State<TeamEditorScreen> {
           ),
           const SizedBox(height: 28),
           FilledButton(
-            onPressed: _saving || _name.text.trim().isEmpty ? null : _save,
+            onPressed: _saving || _name.text.trim().length < 2 ? null : _save,
             child: Text(_saving ? 'Saving...' : 'Save team'),
           ),
         ],
@@ -257,9 +295,11 @@ class TeamDetailScreen extends StatefulWidget {
 }
 
 class _TeamDetailScreenState extends State<TeamDetailScreen> {
+  late Team _team = widget.team;
   List<Player> _players = [];
   bool _loading = true;
   bool _started = false;
+  bool _busy = false;
 
   @override
   void didChangeDependencies() {
@@ -272,96 +312,148 @@ class _TeamDetailScreenState extends State<TeamDetailScreen> {
 
   Future<void> _load() async {
     final repo = AppScope.of(context).repository;
+    if (TeamAccess.roles.value == null) await TeamAccess.refresh(repo.client);
     final players = await repo.getPlayers(teamId: widget.team.id);
+    final teams = await repo.getTeams();
     if (!mounted) return;
     setState(() {
+      _team = teams.where((t) => t.id == widget.team.id).firstOrNull ?? _team;
       _players = players;
       _loading = false;
     });
   }
 
-  Future<void> _addPlayer() async {
-    final player = await showModalBottomSheet<Player>(
+  /// Runs one change; a refused one tells the person why.
+  Future<bool> _change(Future<void> Function() action) async {
+    if (_busy) return false;
+    setState(() => _busy = true);
+    try {
+      await action();
+      return true;
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(friendlyError(error))));
+      }
+      return false;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _editPlayer([Player? player]) async {
+    final repo = AppScope.of(context).repository;
+    final edited = await showModalBottomSheet<Player>(
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
-      builder: (_) => PlayerEditorSheet(teamId: widget.team.id),
+      builder: (_) => SafeArea(
+        top: false,
+        child: PlayerEditorSheet(teamId: _team.id, player: player),
+      ),
     );
-    if (player != null) {
-      final repo = AppScope.of(context).repository;
-      try {
-        await repo.upsertPlayer(player);
-        if (mounted) _load();
-      } catch (err) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(err.toString().replaceFirst('Exception: ', '')),
-          ),
-        );
-      }
-    }
+    if (edited == null || !mounted) return;
+    if (await _change(() => repo.upsertPlayer(edited)) && mounted) _load();
+  }
+
+  Future<void> _addFromContacts() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => ContactPlayersScreen(
+          teamId: _team.id,
+          teamName: _team.name,
+          squad: {for (final player in _players) player.id: player.name},
+        ),
+      ),
+    );
+    if (mounted) _load();
+  }
+
+  Future<void> _removePlayer(Player player) async {
+    final repo = AppScope.of(context).repository;
+    final sure = await confirmTeamAction(
+      context,
+      title: 'Remove ${player.name}?',
+      body: '${player.name} will no longer be in the ${_team.name} squad. '
+          'Old scorecards do not change.',
+      action: 'Remove',
+    );
+    if (!sure || !mounted) return;
+    if (await _change(() => repo.deletePlayer(player.id)) && mounted) _load();
   }
 
   Future<void> _deleteTeam() async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Delete team?'),
-        content: const Text(
-          'Players stay in your list but are removed from this team.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Delete'),
-          ),
-        ],
-      ),
+    final repo = AppScope.of(context).repository;
+    final sure = await confirmTeamAction(
+      context,
+      title: 'Delete ${_team.name}?',
+      body: 'The team and its squad are removed. This cannot be undone.',
+      action: 'Delete',
     );
-    if (ok == true) {
-      try {
-        await AppScope.of(context).repository.deleteTeam(widget.team.id);
-        if (mounted) Navigator.of(context).pop();
-      } catch (err) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(err.toString().replaceFirst('Exception: ', '')),
-          ),
-        );
-      }
+    if (!sure || !mounted) return;
+    if (await _change(() => repo.deleteTeam(_team.id)) && mounted) {
+      Navigator.of(context).pop();
     }
   }
 
+  Future<void> _leaveTeam() async {
+    final repo = AppScope.of(context).repository;
+    final sure = await confirmTeamAction(
+      context,
+      title: 'Leave ${_team.name}?',
+      body: 'The team owner will be informed. You need a new invitation to join again.',
+      action: 'Leave team',
+    );
+    if (!sure || !mounted) return;
+    final left = await _change(() => TeamMembersApi(repo.client).leave(_team.id));
+    if (!left) return;
+    TeamAccess.update(_team.id, null);
+    if (mounted) Navigator.of(context).pop();
+  }
+
+  Future<void> _push(Widget page) async {
+    await Navigator.of(context).push(MaterialPageRoute(builder: (_) => page));
+    if (mounted) _load();
+  }
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: TeamAccess.roles,
+    builder: (context, _, _) => _page(context),
+  );
+
+  Widget _page(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final member = TeamAccess.isMember(_team.id);
+    final owner = TeamAccess.isOwner(_team.id);
+    final canEdit = TeamAccess.canEdit(_team.id);
     return Scaffold(
       appBar: AppBar(
-        title: Text(widget.team.name),
+        title: Text(_team.name),
         actions: [
-          PopupMenuButton<String>(
-            onSelected: (v) async {
-              if (v == 'delete') await _deleteTeam();
-              if (v == 'edit' && mounted) {
-                await Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => TeamEditorScreen(team: widget.team),
-                  ),
-                );
-                if (mounted) _load();
-              }
-            },
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: 'edit', child: Text('Edit team')),
-              PopupMenuItem(value: 'delete', child: Text('Delete team')),
-            ],
-          ),
+          if (member)
+            IconButton(
+              tooltip: 'Members',
+              onPressed: () => _push(TeamMembersScreen(team: _team)),
+              icon: const Icon(Icons.manage_accounts_outlined),
+            ),
+          if (member)
+            PopupMenuButton<String>(
+              enabled: !_busy,
+              onSelected: (value) => switch (value) {
+                'edit' => _push(TeamEditorScreen(team: _team)),
+                'delete' => _deleteTeam(),
+                _ => _leaveTeam(),
+              },
+              itemBuilder: (_) => [
+                if (canEdit)
+                  const PopupMenuItem(value: 'edit', child: Text('Edit team')),
+                if (owner)
+                  const PopupMenuItem(value: 'delete', child: Text('Delete team'))
+                else
+                  const PopupMenuItem(value: 'leave', child: Text('Leave team')),
+              ],
+            ),
         ],
       ),
       body: Column(
@@ -371,19 +463,19 @@ class _TeamDetailScreenState extends State<TeamDetailScreen> {
             margin: const EdgeInsets.all(16),
             padding: const EdgeInsets.all(18),
             decoration: BoxDecoration(
-              color: widget.team.color.withValues(alpha: 0.12),
+              color: _team.color.withValues(alpha: 0.12),
               borderRadius: BorderRadius.circular(18),
             ),
             child: Row(
               children: [
-                TeamBadge(team: widget.team, size: 54),
+                TeamBadge(team: _team, size: 54),
                 const SizedBox(width: 14),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        widget.team.name,
+                        _team.name,
                         style: Theme.of(context).textTheme.titleLarge
                             ?.copyWith(fontWeight: FontWeight.w800),
                       ),
@@ -395,6 +487,16 @@ class _TeamDetailScreenState extends State<TeamDetailScreen> {
                           fontSize: 13,
                         ),
                       ),
+                      if (!canEdit) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          'Only the owner, captain or manager can change this team.',
+                          style: TextStyle(
+                            color: scheme.onSurfaceVariant,
+                            fontSize: 11.5,
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -406,11 +508,18 @@ class _TeamDetailScreenState extends State<TeamDetailScreen> {
             child: Row(
               children: [
                 const Expanded(child: SectionHeader(title: 'Squad')),
-                TextButton.icon(
-                  onPressed: _addPlayer,
-                  icon: const Icon(Icons.person_add, size: 18),
-                  label: const Text('Add'),
-                ),
+                if (canEdit) ...[
+                  TextButton.icon(
+                    onPressed: _busy ? null : _addFromContacts,
+                    icon: const Icon(Icons.contacts_outlined, size: 18),
+                    label: const Text('Contacts'),
+                  ),
+                  TextButton.icon(
+                    onPressed: _busy ? null : _editPlayer,
+                    icon: const Icon(Icons.person_add, size: 18),
+                    label: const Text('Add'),
+                  ),
+                ],
               ],
             ),
           ),
@@ -421,23 +530,28 @@ class _TeamDetailScreenState extends State<TeamDetailScreen> {
                 ? EmptyState(
                     icon: Icons.person_add_alt,
                     title: 'Empty squad',
-                    body: 'Add at least two players to play a match.',
-                    action: FilledButton.icon(
-                      onPressed: _addPlayer,
-                      icon: const Icon(Icons.add),
-                      label: const Text('Add player'),
-                    ),
+                    body: canEdit
+                        ? 'Add at least two players to play a match.'
+                        : 'The captain has not added any players yet.',
+                    action: canEdit
+                        ? FilledButton.icon(
+                            onPressed: _busy ? null : _editPlayer,
+                            icon: const Icon(Icons.add),
+                            label: const Text('Add player'),
+                          )
+                        : null,
                   )
                 : ListView.separated(
                     padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
                     itemCount: _players.length,
-                    separatorBuilder: (_, __) => const SizedBox(height: 8),
+                    separatorBuilder: (_, _) => const SizedBox(height: 8),
                     itemBuilder: (context, i) {
                       final p = _players[i];
                       return StaggeredEntrance(
                         index: i,
                         child: Card(
                           child: ListTile(
+                            onTap: canEdit && !_busy ? () => _editPlayer(p) : null,
                             title: Text(
                               p.name,
                               style: const TextStyle(
@@ -448,28 +562,13 @@ class _TeamDetailScreenState extends State<TeamDetailScreen> {
                               '${p.role.label} · ${p.battingStyle.short}',
                               style: const TextStyle(fontSize: 12),
                             ),
-                            trailing: IconButton(
-                              icon: const Icon(Icons.delete_outline),
-                              onPressed: () async {
-                                try {
-                                  await AppScope.of(context).repository
-                                      .deletePlayer(p.id);
-                                  if (mounted) _load();
-                                } catch (err) {
-                                  if (!mounted) return;
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(
-                                      content: Text(
-                                        err.toString().replaceFirst(
-                                          'Exception: ',
-                                          '',
-                                        ),
-                                      ),
-                                    ),
-                                  );
-                                }
-                              },
-                            ),
+                            trailing: canEdit
+                                ? IconButton(
+                                    tooltip: 'Remove player',
+                                    icon: const Icon(Icons.delete_outline),
+                                    onPressed: _busy ? null : () => _removePlayer(p),
+                                  )
+                                : null,
                           ),
                         ),
                       );
@@ -501,76 +600,86 @@ class _PlayerEditorSheetState extends State<PlayerEditorSheet> {
       widget.player?.battingStyle ?? BattingStyle.rightHanded;
   late BowlingStyle _bowling = widget.player?.bowlingStyle ?? BowlingStyle.none;
 
+  bool get _nameHasLetter =>
+      RegExp(r'\p{L}', unicode: true).hasMatch(_name.text);
+
   @override
   Widget build(BuildContext context) {
     return Padding(
       padding: EdgeInsets.only(
-        left: 20,
-        right: 20,
-        top: 4,
-        bottom: MediaQuery.of(context).viewInsets.bottom + 20,
+        bottom: MediaQuery.of(context).viewInsets.bottom,
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
-            widget.player == null ? 'Add player' : 'Edit player',
-            style: Theme.of(context).textTheme.titleLarge
-                ?.copyWith(fontWeight: FontWeight.w800),
-          ),
-          const SizedBox(height: 16),
-          TextField(
-            controller: _name,
-            textCapitalization: TextCapitalization.words,
-            decoration: const InputDecoration(labelText: 'Player name'),
-            onChanged: (_) => setState(() {}),
-          ),
-          const SizedBox(height: 12),
-          DropdownButtonFormField<PlayerRole>(
-            initialValue: _role,
-            decoration: const InputDecoration(labelText: 'Role'),
-            items: PlayerRole.values
-                .map((e) => DropdownMenuItem(value: e, child: Text(e.label)))
-                .toList(),
-            onChanged: (v) => setState(() => _role = v ?? _role),
-          ),
-          const SizedBox(height: 12),
-          DropdownButtonFormField<BattingStyle>(
-            initialValue: _batting,
-            decoration: const InputDecoration(labelText: 'Batting'),
-            items: BattingStyle.values
-                .map((e) => DropdownMenuItem(value: e, child: Text(e.label)))
-                .toList(),
-            onChanged: (v) => setState(() => _batting = v ?? _batting),
-          ),
-          const SizedBox(height: 12),
-          DropdownButtonFormField<BowlingStyle>(
-            initialValue: _bowling,
-            decoration: const InputDecoration(labelText: 'Bowling'),
-            items: BowlingStyle.values
-                .map((e) => DropdownMenuItem(value: e, child: Text(e.label)))
-                .toList(),
-            onChanged: (v) => setState(() => _bowling = v ?? _bowling),
-          ),
-          const SizedBox(height: 20),
-          FilledButton(
-            onPressed: _name.text.trim().isEmpty
-                ? null
-                : () => Navigator.of(context).pop(
-                    Player(
-                      id: widget.player?.id ?? _uuid.v4(),
-                      name: _name.text.trim(),
-                      role: _role,
-                      battingStyle: _batting,
-                      bowlingStyle: _bowling,
-                      teamId: widget.teamId,
-                      createdAt: widget.player?.createdAt ?? DateTime.now(),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              widget.player == null ? 'Add player' : 'Edit player',
+              style: Theme.of(context).textTheme.titleLarge
+                  ?.copyWith(fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: _name,
+              textCapitalization: TextCapitalization.words,
+              decoration: InputDecoration(
+                labelText: 'Player name',
+                // A name needs a letter: a phone number typed here by mistake
+                // would otherwise become the player's name.
+                errorText: _nameHasLetter || _name.text.trim().isEmpty
+                    ? null
+                    : 'Enter the player\'s name (letters, not only numbers).',
+              ),
+              onChanged: (_) => setState(() {}),
+            ),
+            const SizedBox(height: 12),
+            DropdownButtonFormField<PlayerRole>(
+              initialValue: _role,
+              decoration: const InputDecoration(labelText: 'Role'),
+              items: PlayerRole.values
+                  .map((e) => DropdownMenuItem(value: e, child: Text(e.label)))
+                  .toList(),
+              onChanged: (v) => setState(() => _role = v ?? _role),
+            ),
+            const SizedBox(height: 12),
+            DropdownButtonFormField<BattingStyle>(
+              initialValue: _batting,
+              decoration: const InputDecoration(labelText: 'Batting'),
+              items: BattingStyle.values
+                  .map((e) => DropdownMenuItem(value: e, child: Text(e.label)))
+                  .toList(),
+              onChanged: (v) => setState(() => _batting = v ?? _batting),
+            ),
+            const SizedBox(height: 12),
+            DropdownButtonFormField<BowlingStyle>(
+              initialValue: _bowling,
+              decoration: const InputDecoration(labelText: 'Bowling'),
+              items: BowlingStyle.values
+                  .map((e) => DropdownMenuItem(value: e, child: Text(e.label)))
+                  .toList(),
+              onChanged: (v) => setState(() => _bowling = v ?? _bowling),
+            ),
+            const SizedBox(height: 20),
+            FilledButton(
+              onPressed: _name.text.trim().isEmpty || !_nameHasLetter
+                  ? null
+                  : () => Navigator.of(context).pop(
+                      Player(
+                        id: widget.player?.id ?? _uuid.v4(),
+                        name: _name.text.trim(),
+                        role: _role,
+                        battingStyle: _batting,
+                        bowlingStyle: _bowling,
+                        teamId: widget.teamId,
+                        createdAt: widget.player?.createdAt ?? DateTime.now(),
+                      ),
                     ),
-                  ),
-            child: Text(widget.player == null ? 'Add to squad' : 'Save'),
-          ),
-        ],
+              child: Text(widget.player == null ? 'Add to squad' : 'Save'),
+            ),
+          ],
+        ),
       ),
     );
   }

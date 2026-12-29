@@ -2,7 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../data/tournament_api.dart';
+import '../data/v1_auth_retry.dart';
 import '../state/app_state.dart';
+import 'city_picker_screen.dart';
+import 'ground_picker_screen.dart';
 import 'theme.dart';
 import 'tournament_detail_screen.dart';
 
@@ -48,6 +51,7 @@ class _TournamentFormScreenState extends State<TournamentFormScreen> {
 
   late DateTime? _startDate;
   late DateTime? _endDate;
+  late DateTime? _closesAt;
   late String _category;
   late String _ballType;
   late String _pitchType;
@@ -76,6 +80,7 @@ class _TournamentFormScreenState extends State<TournamentFormScreen> {
     );
     _startDate = t?.startDate;
     _endDate = t?.endDate;
+    _closesAt = t?.registrationClosesAt;
     _category = t?.category ?? 'OPEN';
     _ballType = t?.ballType ?? 'Tennis';
     _pitchType = t?.pitchType ?? 'Turf';
@@ -93,8 +98,14 @@ class _TournamentFormScreenState extends State<TournamentFormScreen> {
     _appliedDefaults = true;
     final app = AppScope.of(context);
     if (_organiserName.text.isEmpty) _organiserName.text = app.userName;
+    if (_organiserNumber.text.isEmpty) {
+      final digits = app.phone.replaceAll(RegExp(r'\D'), '');
+      _organiserNumber.text = digits.length == 12 && digits.startsWith('91')
+          ? digits.substring(2)
+          : digits;
+    }
     if (_organiserEmail.text.isEmpty) {
-      _organiserEmail.text = app.session?.email ?? '';
+      _organiserEmail.text = app.email;
     }
   }
 
@@ -126,6 +137,59 @@ class _TournamentFormScreenState extends State<TournamentFormScreen> {
         if (_endDate != null && _endDate!.isBefore(picked)) _endDate = picked;
       } else {
         _endDate = picked;
+      }
+    });
+  }
+
+  /// Entries stay open until the end of the chosen day.
+  Future<void> _pickLastDate() async {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final current = _closesAt;
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: current == null || current.isBefore(today) ? today : current,
+      firstDate: today,
+      lastDate: DateTime(now.year + 5),
+      helpText: 'Last date for team entries',
+    );
+    if (picked == null || !mounted) return;
+    setState(
+      () => _closesAt = DateTime(picked.year, picked.month, picked.day, 23, 59),
+    );
+  }
+
+  Future<void> _pickCity() async {
+    final city = await Navigator.of(context).push<String>(
+      MaterialPageRoute(
+        builder: (_) => CityPickerScreen(
+          selected: _city.text.trim().isEmpty ? null : _city.text.trim(),
+        ),
+      ),
+    );
+    if (city == null || !mounted) return;
+    setState(() => _city.text = city);
+  }
+
+  Future<void> _pickGround() async {
+    final city = _city.text.trim();
+    if (city.isEmpty) {
+      _snack('Select a city first.');
+      return;
+    }
+    final ground = await Navigator.of(context).push<GroundOption>(
+      MaterialPageRoute(
+        builder: (_) => GroundPickerScreen(
+          city: city,
+          selected: _ground.text.trim(),
+        ),
+      ),
+    );
+    if (ground == null || !mounted) return;
+    setState(() {
+      _ground.text = ground.name;
+      if (_pitchTypes.contains(ground.recommendedPitch)) {
+        _pitchType = ground.recommendedPitch;
       }
     });
   }
@@ -212,6 +276,7 @@ class _TournamentFormScreenState extends State<TournamentFormScreen> {
       'organiserEmail': _organiserEmail.text.trim(),
       'startDate': _startDate!.millisecondsSinceEpoch,
       'endDate': _endDate!.millisecondsSinceEpoch,
+      'registrationClosesAt': _closesAt?.millisecondsSinceEpoch,
       'category': _category,
       'ballType': _ballType,
       'pitchType': _pitchType,
@@ -224,9 +289,13 @@ class _TournamentFormScreenState extends State<TournamentFormScreen> {
 
     setState(() => _saving = true);
     try {
-      final saved = _editing
-          ? await _api.update(token, widget.existing!.id, payload)
-          : await _api.create(token, payload);
+      final state = AppScope.of(context);
+      final saved = await withV1AuthRetry(
+        state,
+        (t) => _editing
+            ? _api.update(t, widget.existing!.id, payload)
+            : _api.create(t, payload),
+      );
       if (!mounted) return;
       if (_editing) {
         Navigator.pop(context, saved);
@@ -295,8 +364,24 @@ class _TournamentFormScreenState extends State<TournamentFormScreen> {
           ),
           const SizedBox(height: 22),
           _field(_name, 'Tournament / series name', required: true),
-          _field(_city, 'City', required: true),
-          _field(_ground, 'Ground', required: true, hint: 'Search by name'),
+          _field(
+            _city,
+            'City',
+            required: true,
+            hint: 'Select city',
+            readOnly: true,
+            onTap: _pickCity,
+            suffixIcon: Icons.chevron_right_rounded,
+          ),
+          _field(
+            _ground,
+            'Ground',
+            required: true,
+            hint: 'Select or search ground',
+            readOnly: true,
+            onTap: _pickGround,
+            suffixIcon: Icons.location_on_outlined,
+          ),
           _field(_organiserName, 'Organiser name', required: true),
           _field(
             _organiserNumber,
@@ -309,7 +394,7 @@ class _TournamentFormScreenState extends State<TournamentFormScreen> {
             _organiserEmail,
             'Organiser email',
             keyboard: TextInputType.emailAddress,
-            helper: '*Get updated with CricketHeroes offers and help videos on mail.',
+            helper: 'Used only for updates about this tournament.',
           ),
           const SizedBox(height: 6),
           const _SectionLabel('Tournament dates'),
@@ -332,6 +417,30 @@ class _TournamentFormScreenState extends State<TournamentFormScreen> {
                 ),
               ),
             ],
+          ),
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              Expanded(
+                child: _dateField(
+                  'Last date for team entries',
+                  _closesAt,
+                  _pickLastDate,
+                  required: false,
+                ),
+              ),
+              if (_closesAt != null)
+                IconButton(
+                  tooltip: 'Remove last date',
+                  onPressed: () => setState(() => _closesAt = null),
+                  icon: const Icon(Icons.close_rounded, size: 18),
+                ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Teams whose players have not all registered by this date are not entered. Captains get a reminder 24 hours before.',
+            style: TextStyle(fontSize: 10.5, color: scheme.onSurfaceVariant),
           ),
           const SizedBox(height: 20),
           const _SectionLabel('Tournament category', required: true),
@@ -419,7 +528,7 @@ class _TournamentFormScreenState extends State<TournamentFormScreen> {
               ),
             ),
           _checkbox(
-            'Do you need officials? (e.g. Umpire, Scoree)',
+            'Do you need officials? (e.g. Umpire, Scorer)',
             _needOfficials,
             (value) => setState(() => _needOfficials = value),
           ),
@@ -562,6 +671,9 @@ class _TournamentFormScreenState extends State<TournamentFormScreen> {
     String? helper,
     TextInputType? keyboard,
     List<TextInputFormatter>? inputFormatters,
+    bool readOnly = false,
+    VoidCallback? onTap,
+    IconData? suffixIcon,
   }) {
     final scheme = Theme.of(context).colorScheme;
     return Padding(
@@ -586,12 +698,17 @@ class _TournamentFormScreenState extends State<TournamentFormScreen> {
             controller: controller,
             keyboardType: keyboard,
             inputFormatters: inputFormatters,
+            readOnly: readOnly,
+            onTap: onTap,
             style: const TextStyle(fontSize: 14.5),
             decoration: InputDecoration(
               hintText: hint,
               isDense: true,
               filled: false,
               contentPadding: const EdgeInsets.only(top: 6, bottom: 8),
+              suffixIcon: suffixIcon == null
+                  ? null
+                  : Icon(suffixIcon, size: 19, color: scheme.onSurfaceVariant),
               enabledBorder: UnderlineInputBorder(
                 borderSide: BorderSide(color: scheme.outlineVariant),
               ),
@@ -613,7 +730,12 @@ class _TournamentFormScreenState extends State<TournamentFormScreen> {
     );
   }
 
-  Widget _dateField(String label, DateTime? value, VoidCallback onTap) {
+  Widget _dateField(
+    String label,
+    DateTime? value,
+    VoidCallback onTap, {
+    bool required = true,
+  }) {
     final scheme = Theme.of(context).colorScheme;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -624,10 +746,11 @@ class _TournamentFormScreenState extends State<TournamentFormScreen> {
               label,
               style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
             ),
-            const Text(
-              ' *',
-              style: TextStyle(fontSize: 11, color: AppColors.red),
-            ),
+            if (required)
+              const Text(
+                ' *',
+                style: TextStyle(fontSize: 11, color: AppColors.red),
+              ),
           ],
         ),
         InkWell(

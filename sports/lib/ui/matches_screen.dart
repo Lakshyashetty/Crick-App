@@ -1,9 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../data/models.dart';
+import '../data/scoring_lock.dart';
 import '../state/app_state.dart';
-import 'match_center_screen.dart';
-import 'scoring_screen.dart';
+import 'match_page.dart';
 import 'skeletons.dart';
 import 'staggered.dart';
 import 'widgets.dart';
@@ -33,6 +35,7 @@ class _MatchesScreenState extends State<MatchesScreen> {
 
   Future<void> _load() async {
     final repo = AppScope.of(context).repository;
+    unawaited(ScoringLock.refreshMine(repo.client));
     final matches = await repo.getMatches();
     final teams = await repo.getTeams();
     if (!mounted) return;
@@ -46,10 +49,9 @@ class _MatchesScreenState extends State<MatchesScreen> {
   Team? _team(String id) => _teams.where((t) => t.id == id).firstOrNull;
 
   Future<void> _open(Match m) async {
-    final page = m.status == MatchStatus.live || m.status == MatchStatus.setup
-        ? ScoringScreen(matchId: m.id)
-        : MatchCenterScreen(matchId: m.id);
-    await Navigator.of(context).push(MaterialPageRoute(builder: (_) => page));
+    await Navigator.of(
+      context,
+    ).push(MaterialPageRoute(builder: (_) => matchPage(m)));
     if (mounted) _load();
   }
 

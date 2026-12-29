@@ -34,7 +34,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 600));
 
     expect(tester.takeException(), isNull);
-    expect(find.text('Go live with phone'), findsOneWidget);
+    expect(find.text('Record with overlay'), findsOneWidget);
     expect(find.text('Go live with OBS'), findsOneWidget);
   });
 }

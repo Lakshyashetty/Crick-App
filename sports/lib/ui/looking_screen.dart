@@ -44,7 +44,10 @@ class _LookingScreenState extends State<LookingScreen> {
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
-      builder: (_) => ComposeSheet(kind: PostKind.looking, author: author),
+      builder: (_) => SafeArea(
+        top: false,
+        child: ComposeSheet(kind: PostKind.looking, author: author),
+      ),
     );
     if (result != null) {
       await _store.add(result);
@@ -119,6 +122,7 @@ class _LookingScreenState extends State<LookingScreen> {
       floatingActionButton: Padding(
         padding: const EdgeInsets.only(bottom: 96),
         child: FloatingActionButton.extended(
+          heroTag: null,
           onPressed: _compose,
           backgroundColor: Theme.of(context).colorScheme.secondary,
           foregroundColor: Colors.white,

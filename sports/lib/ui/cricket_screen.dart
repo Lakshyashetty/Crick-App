@@ -1,18 +1,20 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../data/models.dart';
 import '../data/repository.dart';
+import '../data/scoring_lock.dart';
 import '../domain/live_score.dart';
 import '../state/app_state.dart';
 import 'go_live_chooser.dart';
 import 'live_strip.dart';
 import 'match_setup_screen.dart';
 import 'matches_screen.dart';
-import 'scoring_screen.dart';
 import 'skeletons.dart';
 import 'staggered.dart';
 import 'stats_screen.dart';
-import 'match_center_screen.dart';
+import 'match_page.dart';
 import 'theme.dart';
 import 'ticker_strip.dart';
 import 'widgets.dart';
@@ -44,6 +46,7 @@ class _CricketScreenState extends State<CricketScreen> {
 
   Future<void> _load() async {
     final repo = AppScope.of(context).repository;
+    unawaited(ScoringLock.refreshMine(repo.client));
     final results = await Future.wait([
       repo.getMatches(),
       repo.getTeams(),
@@ -190,7 +193,7 @@ class _CricketScreenState extends State<CricketScreen> {
                   teamA: _team(entry.value.teamAId),
                   teamB: _team(entry.value.teamBId),
                   score: _scores[entry.value.id],
-                  onTap: () => _open(ScoringScreen(matchId: entry.value.id)),
+                  onTap: () => _open(matchPage(entry.value)),
                 ),
               ),
             ),
@@ -295,11 +298,7 @@ class _CricketScreenState extends State<CricketScreen> {
             match: m,
             teamA: _team(m.teamAId),
             teamB: _team(m.teamBId),
-            onTap: () => _open(
-              m.status == MatchStatus.live || m.status == MatchStatus.setup
-                  ? ScoringScreen(matchId: m.id)
-                  : MatchCenterScreen(matchId: m.id),
-            ),
+            onTap: () => _open(matchPage(m)),
           ),
         );
       },

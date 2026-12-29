@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import jwt from 'jsonwebtoken';
-import { api, broadcastLiveMatch, startRealtime } from './routes.js';
+import { api, broadcastLiveMatch, broadcastPointsChanged, matchHooks, startRealtime } from './routes.js';
 import { packageBySlug, packageFile, packageAsset, contentTypeFor } from './packages.js';
 import { startStreaming } from './streaming.js';
 import { initDb, one, pool } from './db.js';
@@ -16,6 +16,7 @@ import { replayEngine } from './replay/engine.js';
 import { startReplayBridge } from './replay/bridgeServer.js';
 import { allowedOrigins, validateStartupConfig } from './config.js';
 import { createV1Router } from './v1/router.js';
+import { testLoginCode } from './v1/otp.js';
 import { createPgStore } from './v1/store.js';
 import { resolveOutputRedirect } from './v1/broadcastRoutes.js';
 import { packageSecurityHeaders } from './security/headers.js';
@@ -72,28 +73,54 @@ app.use(
 // V2 API (versioned, policy-enforced, safe projections). Legacy /api stays
 // mounted below as a compatibility adapter until clients migrate.
 const v1Store = createPgStore();
-app.use(
-  '/api/v1',
-  createV1Router({
-    store: v1Store,
-    // Baileys accounts in the v1 provider console use the legacy WhatsApp
-    // socket/QR session (same whatsapp_auth table).
-    legacyBaileys: legacyWhatsApp,
-    // Committed v1 scoring commands also refresh the legacy OBS overlay stream
-    // and recompute MVP/badge awards from active (non-voided) deliveries.
-    onScoreCommitted: async (scoreEvent) => {
-      await broadcastLiveMatch(scoreEvent.match_id);
-      if (['score.delivery', 'score.correction', 'score.undo', 'match.final'].includes(scoreEvent.event_type)) {
-        try {
-          const { awardMatch } = await import('./badges.js');
-          await awardMatch(scoreEvent.match_id);
-        } catch (err) {
-          console.error('[awards] recompute failed:', err.message);
-        }
+// Names slow requests in the log. Ids and link tokens are left out.
+app.use('/api', (req, res, next) => {
+  const started = Date.now();
+  res.on('finish', () => {
+    const seconds = (Date.now() - started) / 1000;
+    if (seconds < 3 || String(res.getHeader('content-type') || '').includes('event-stream')) return;
+    const path = req.originalUrl.split('?')[0].replace(/[A-Za-z0-9_-]{12,}/g, (part) => (/\d/.test(part) ? ':id' : part));
+    console.warn(`[slow] ${req.method} ${path} took ${seconds.toFixed(1)}s`);
+  });
+  next();
+});
+/** True when a scoring event can change which matches count in a points table. */
+function endsOrReopens(scoreEvent) {
+  const type = scoreEvent?.event_type;
+  if (type === 'match.final' || type === 'score.undo' || type === 'score.correction') return true;
+  if (type !== 'score.delivery') return false;
+  try {
+    const payload = typeof scoreEvent.payload === 'string' ? JSON.parse(scoreEvent.payload) : scoreEvent.payload || {};
+    return payload?.result?.matchStatus === 'completed';
+  } catch {
+    return false;
+  }
+}
+
+const v1Router = createV1Router({
+  onPointsChanged: (matchIds) => broadcastPointsChanged(matchIds),
+  store: v1Store,
+  // Baileys accounts in the v1 provider console use the legacy WhatsApp
+  // socket/QR session (same whatsapp_auth table).
+  legacyBaileys: legacyWhatsApp,
+  // Committed v1 scoring commands also refresh the legacy OBS overlay stream
+  // and recompute MVP/badge awards from active (non-voided) deliveries.
+  onScoreCommitted: async (scoreEvent) => {
+    await broadcastLiveMatch(scoreEvent.match_id);
+    // A finished, reopened or corrected match can move the points table.
+    if (endsOrReopens(scoreEvent)) await v1Router.fixtureHooks?.pointsChanged?.(scoreEvent.match_id);
+    if (['score.delivery', 'score.correction', 'score.undo', 'match.final'].includes(scoreEvent.event_type)) {
+      try {
+        const { awardMatch } = await import('./badges.js');
+        await awardMatch(scoreEvent.match_id);
+      } catch (err) {
+        console.error('[awards] recompute failed:', err.message);
       }
-    },
-  }),
-);
+    }
+  },
+});
+Object.assign(matchHooks, v1Router.fixtureHooks, { store: v1Store });
+app.use('/api/v1', v1Router);
 
 // Legacy /api/admin/* endpoints accept either the shared admin key or a valid
 // individual admin access token (verified against a live admin session).
@@ -271,7 +298,7 @@ app.get('/t/:id', (_req, res) => {
 
 // Other share links copied from the app: /invite/<x>, /p/<handle>.
 // The app owns the data, so these just explain how to open it.
-app.get(['/invite/:id', '/p/:handle'], (_req, res) => {
+app.get(['/invite/team/:token', '/invite/tournament/:token', '/invite/:id', '/p/:handle'], (_req, res) => {
   res.sendFile(join(__dirname, '..', 'public', 'share.html'));
 });
 
@@ -330,11 +357,29 @@ server.listen(port, () => {
 try {
   console.log('[boot] connecting to database and running migrations...');
   await initDb();
-  console.log('[boot] database ready');
+  const pinged = Date.now();
+  await pool.query('SELECT 1');
+  console.log(`[boot] database ready, each query takes about ${Date.now() - pinged} ms`);
   await replayEngine.init();
   appReady = true;
   console.log('[boot] server ready');
+  if (testLoginCode()) {
+    console.log('[otp] TEST LOGIN IS ON: numbers 10000 00001 to 10000 00999 use TEST_LOGIN_CODE');
+  }
   startRealtime();
+  // Waiting list: last date, 24 hour reminder and any missed check.
+  let sweeping = false;
+  setInterval(async () => {
+    if (sweeping) return;
+    sweeping = true;
+    try {
+      await v1Router.waitlist.sweep();
+    } catch (error) {
+      console.error('[waitlist] check failed:', error.message);
+    } finally {
+      sweeping = false;
+    }
+  }, 60_000).unref();
   startStreaming(console.log);
   // Auto-connect the stored WhatsApp session on hosted (Linux/Render)
   // instances. A Windows dev backend shares the same DATABASE_URL and would

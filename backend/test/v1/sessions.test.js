@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import jwt from 'jsonwebtoken';
 import { createMemoryStore } from './helpers/memoryStore.js';
-import { createSessionService } from '../../src/v1/sessions.js';
+import { createSessionService, LOST_REPLY_MS } from '../../src/v1/sessions.js';
 import { sha256 } from '../../src/v1/http.js';
 
 const SECRET = 'unit-test-secret-0123456789abcdef0123456789';
@@ -55,9 +55,10 @@ test('legacy tokens without typ=access are rejected by v1 auth', () => {
 });
 
 test('refresh rotates the token and reuse revokes the whole family', async () => {
-  const { store, user, sessions } = setup();
+  const { store, user, sessions, advance } = setup();
   const first = await sessions.createSession({ user });
   const second = await sessions.rotate(first.refreshToken);
+  advance(LOST_REPLY_MS + 1);
   assert.notEqual(second.refreshToken, first.refreshToken);
   assert.notEqual(second.session.id, first.session.id);
   assert.equal(second.session.id !== first.session.id, true);
@@ -71,6 +72,32 @@ test('refresh rotates the token and reuse revokes the whole family', async () =>
 
   // The previously valid new token is now dead too.
   await assert.rejects(() => sessions.rotate(second.refreshToken), /no longer valid/);
+});
+
+test('a phone that never got the answer stays signed in, a stolen token does not', async () => {
+  const { store, user, sessions, advance } = setup();
+  const first = await sessions.createSession({ user });
+  const lost = await sessions.rotate(first.refreshToken);
+  advance(30_000);
+  const lostToo = await sessions.rotate(first.refreshToken);
+  advance(30_000);
+  const second = await sessions.rotate(first.refreshToken);
+  const live = store.__state.sessions.filter((s) => !s.revoked_at);
+  assert.deepEqual(live.map((s) => s.id), [second.session.id], 'only one session stays open');
+
+  // The phone goes on normally; after that the first token is worth nothing.
+  const third = await sessions.rotate(second.refreshToken);
+  assert.equal(third.tokenType, 'Bearer');
+  await assert.rejects(() => sessions.rotate(first.refreshToken), /no longer valid/);
+  assert.ok(store.__state.sessions.every((s) => s.revoked_at), 'reuse still closes everything');
+
+  // Two holders of one token: the second one to come back closes both.
+  const again = await sessions.createSession({ user });
+  const phone = await sessions.rotate(again.refreshToken);
+  const thief = await sessions.rotate(again.refreshToken);
+  await assert.rejects(() => sessions.rotate(phone.refreshToken), /no longer valid/);
+  await assert.rejects(() => sessions.rotate(thief.refreshToken), /no longer valid/);
+  assert.ok(lost && lostToo);
 });
 
 test('expired and unknown refresh tokens are rejected', async () => {

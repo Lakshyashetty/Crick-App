@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:uuid/uuid.dart';
 
+import '../data/friendly_error.dart';
 import '../data/models.dart';
+import '../data/team_access.dart';
 import '../state/app_state.dart';
 import 'add_players_screen.dart';
 import 'city_picker_screen.dart';
@@ -85,6 +87,7 @@ class _TeamPickerScreenState extends State<TeamPickerScreen> {
 
   Future<void> _load() async {
     final repo = AppScope.of(context).repository;
+    if (TeamAccess.roles.value == null) await TeamAccess.refresh(repo.client);
     final teams = await repo.getTeams();
     final players = await repo.getPlayers();
     final counts = <String, int>{};
@@ -105,6 +108,7 @@ class _TeamPickerScreenState extends State<TeamPickerScreen> {
     final query = _query.trim().toLowerCase();
     return _teams
         .where((team) => team.id != _otherTeamId)
+        .where((team) => TeamAccess.isMember(team.id) == (_tab == 0))
         .where(
           (team) =>
               query.isEmpty ||
@@ -179,7 +183,7 @@ class _TeamPickerScreenState extends State<TeamPickerScreen> {
     } catch (error) {
       if (!mounted) return;
       setState(() => _saving = false);
-      _snack(error.toString().replaceFirst('Exception: ', ''));
+      _snack(friendlyError(error));
     }
   }
 
@@ -191,7 +195,7 @@ class _TeamPickerScreenState extends State<TeamPickerScreen> {
       backgroundColor: AppColors.iosCard,
       builder: (sheetContext) => SafeArea(
         top: false,
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(20, 2, 20, 20),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -340,52 +344,6 @@ class _TeamPickerScreenState extends State<TeamPickerScreen> {
     );
   }
 
-  Future<void> _showQrInfo() async {
-    await showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      backgroundColor: AppColors.iosCard,
-      builder: (sheetContext) => SafeArea(
-        top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(24, 0, 24, 28),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 56,
-                height: 56,
-                decoration: BoxDecoration(
-                  color: AppColors.limeVolt.withValues(alpha: 0.15),
-                  shape: BoxShape.circle,
-                  border: Border.all(
-                    color: AppColors.limeVolt.withValues(alpha: 0.3),
-                  ),
-                ),
-                child: const Icon(
-                  Icons.qr_code_scanner_rounded,
-                  size: 26,
-                  color: AppColors.limeVolt,
-                ),
-              ),
-              const SizedBox(height: 12),
-              Text(
-                'Scan a team QR code',
-                style: AppText.titleMd.copyWith(color: AppColors.textPrimary),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                'Open a team’s club QR and scan it to add that squad to this match.',
-                textAlign: TextAlign.center,
-                style: AppText.bodySm.copyWith(color: AppColors.textMuted),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final visible = _visibleTeams();
@@ -438,12 +396,6 @@ class _TeamPickerScreenState extends State<TeamPickerScreen> {
                   ),
                 ),
               ),
-              _CircleButton(
-                icon: Icons.qr_code_scanner_rounded,
-                tooltip: 'Scan team QR code',
-                onTap: _showQrInfo,
-              ),
-              const SizedBox(width: 8),
               _CircleButton(
                 icon: Icons.search_rounded,
                 tooltip: 'Focus search',
@@ -609,14 +561,6 @@ class _TeamPickerScreenState extends State<TeamPickerScreen> {
   }
 
   Widget _buildBody(List<Team> visible) {
-    if (_tab == 1) {
-      return _emptyState(
-        icon: Icons.groups_2_outlined,
-        title: 'No opponents yet',
-        body: 'No recent opponents found. Create an opponent squad or scan their team QR code.',
-        onAction: () => setState(() => _tab = 2),
-      );
-    }
     if (_tab == 2) {
       return _buildAddForm();
     }
@@ -633,12 +577,24 @@ class _TeamPickerScreenState extends State<TeamPickerScreen> {
       );
     }
     if (visible.isEmpty) {
+      final other = _otherTeamId;
+      final onlyTeamTaken = other != null && TeamAccess.isMember(other);
       return _emptyState(
         icon: Icons.groups_2_outlined,
-        title: _query.isEmpty ? 'No teams yet' : 'No team matches "$_query"',
-        body: _query.isEmpty
-            ? "You haven't added or joined any teams yet. Create a new team or scan a QR code to get started."
-            : 'Try another name, or create a new team to add it here.',
+        title: _query.isNotEmpty
+            ? 'No team matches "$_query"'
+            : _tab == 1
+            ? 'No opponents yet'
+            : onlyTeamTaken
+            ? 'No other team of yours'
+            : 'No teams yet',
+        body: _query.isNotEmpty
+            ? 'Try another name, or create a new team to add it here.'
+            : _tab == 1
+            ? 'Teams of other people appear here.'
+            : onlyTeamTaken
+            ? 'Your team is already on the other side. Choose this one under Opponents, or create a new team.'
+            : 'Teams you own or play for appear here. All other teams are under Opponents.',
         onAction: () => setState(() => _tab = 2),
       );
     }
@@ -725,13 +681,6 @@ class _TeamPickerScreenState extends State<TeamPickerScreen> {
                         icon: Icons.add_rounded,
                         filled: true,
                         onTap: onAction,
-                      ),
-                      const SizedBox(height: 12),
-                      _emptyAction(
-                        label: 'Scan team QR',
-                        icon: Icons.qr_code_scanner_rounded,
-                        filled: false,
-                        onTap: _showQrInfo,
                       ),
                     ],
                   ),

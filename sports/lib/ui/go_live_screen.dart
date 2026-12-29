@@ -9,6 +9,7 @@ import '../data/api.dart';
 import '../data/live_settings.dart';
 import '../state/whip_publisher.dart';
 import '../state/app_state.dart';
+import 'coming_soon.dart';
 import 'skeletons.dart';
 import 'theme.dart';
 
@@ -231,16 +232,39 @@ class _GoLiveScreenState extends State<GoLiveScreen> {
           ),
         ),
         const SizedBox(height: 8),
-        FilledButton(
-          onPressed: _unlocking ? null : _unlock,
-          child: Text(_unlocking ? 'Activating...' : 'Unlock Pro'),
+        FilledButton.icon(
+          onPressed: _unlocking
+              ? null
+              : kProLive
+              ? _unlock
+              : () => showComingSoon(
+                  context,
+                  feature: 'Go Live with PRO',
+                  body:
+                      'Streaming with PRO will be live in an upcoming update. '
+                      'Until then you can still use Record with overlay on '
+                      'your match.',
+                ),
+          icon: Icon(kProLive ? Icons.workspace_premium_rounded : Icons.lock_rounded),
+          label: Text(
+            _unlocking
+                ? 'Activating...'
+                : kProLive
+                ? 'Unlock Pro'
+                : 'Coming soon',
+          ),
         ),
         const SizedBox(height: 8),
         Text(
-          'Local demo unlock — no payment is taken.',
+          'PRO plans will be available soon. No payment is taken today.',
           textAlign: TextAlign.center,
           style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
         ),
+        if (!kProLive && canUnlockProForTesting)
+          TextButton(
+            onPressed: _unlocking ? null : _unlock,
+            child: const Text('Unlock PRO for testing (debug build only)'),
+          ),
       ],
     );
   }

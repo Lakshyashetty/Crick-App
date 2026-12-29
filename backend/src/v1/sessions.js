@@ -7,11 +7,15 @@ import { publicSession } from './projections.js';
  * V2 session model:
  *  - short-lived access JWT (default 15 min), typ=access, bound to a session id
  *  - rotating opaque refresh token (default 30 days), only its SHA-256 is stored
- *  - refresh-token reuse revokes the whole session family
+ *  - refresh-token reuse revokes the whole session family, except shortly after
+ *    a rotation whose answer may have been lost on the way to the phone
  */
 
 export const DEFAULT_ACCESS_TTL_SECONDS = 15 * 60;
 export const DEFAULT_REFRESH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** So long the phone may ask again with the token it still has. */
+export const LOST_REPLY_MS = 10 * 60 * 1000;
 
 const randomId = (prefix) => `${prefix}${randomBytes(12).toString('hex')}`;
 const newRefreshToken = () => randomBytes(32).toString('hex');
@@ -93,12 +97,19 @@ export function createSessionService({ store, secret, env = process.env, now = (
     const row = await store.findSessionByRefreshHash(sha256(refreshToken));
     if (!row) throw ApiError.unauthenticated('Invalid refresh token');
 
+    let lostId = null;
     if (row.revoked_at) {
-      if (row.revoked_reason === 'rotated') {
-        // A rotated token was presented again: assume theft and kill the family.
+      // The phone may never have received the answer to its last request. Then
+      // the token it should have got is still unused, and is replaced now.
+      if (row.revoked_reason === 'rotated' && now() - Number(row.revoked_at) <= LOST_REPLY_MS) {
+        const next = await store.findSessionById(row.replaced_by);
+        if (next && !next.revoked_at) lostId = next.id;
+      }
+      if (!lostId && ['rotated', 'superseded'].includes(row.revoked_reason)) {
+        // A spent token was presented again: assume theft and kill the family.
         await store.revokeFamily(row.family_id, 'reuse_detected', now());
       }
-      throw ApiError.unauthenticated('Refresh token is no longer valid');
+      if (!lostId) throw ApiError.unauthenticated('Refresh token is no longer valid');
     }
     if (Number(row.expires_at) <= now()) {
       throw ApiError.unauthenticated('Refresh token expired');
@@ -115,7 +126,9 @@ export function createSessionService({ store, secret, env = process.env, now = (
       userAgent: row.user_agent,
       ipHash: row.ip_hash,
     });
-    const swapped = await store.rotateSession(row.id, nextRow, now());
+    const swapped = lostId
+      ? await store.replaceLostSession(row.id, lostId, nextRow, now())
+      : await store.rotateSession(row.id, nextRow, now());
     if (!swapped) {
       // Lost a race with another refresh using the same token.
       await store.revokeFamily(row.family_id, 'reuse_detected', now());
@@ -178,6 +191,22 @@ export function createSessionService({ store, secret, env = process.env, now = (
     }
   }
 
+  /** Optional auth for public reads that add private fields for members. */
+  function optionalAuth(req, _res, next) {
+    const header = String(req.headers.authorization || '');
+    const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    if (!token) {
+      req.user = null;
+      return next();
+    }
+    try {
+      req.user = verifyAccessToken(token);
+    } catch {
+      req.user = null;
+    }
+    return next();
+  }
+
   return {
     ttl,
     createSession,
@@ -188,5 +217,6 @@ export function createSessionService({ store, secret, env = process.env, now = (
     revokeSession,
     verifyAccessToken,
     requireAuth,
+    optionalAuth,
   };
 }

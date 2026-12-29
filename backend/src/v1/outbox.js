@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { isTestPhone } from './otp.js';
 
 /**
  * Transactional outbox worker/delivery service.
@@ -46,6 +47,7 @@ export function createOutboxService({
   }
 
   function messageText(event, payload) {
+    if (payload.message) return `ActiScore: ${payload.message}`;
     const label = String(event.event_type || '')
       .replace(/[._]/g, ' ')
       .replace(/\b\w/g, (c) => c.toUpperCase());
@@ -77,6 +79,8 @@ export function createOutboxService({
         entity_id: payload.entityId || event.aggregate_id,
         is_read: 0,
         created_at: now(),
+        title: payload.title || '',
+        message: payload.message || '',
       });
       inApp = true;
     }
@@ -87,7 +91,7 @@ export function createOutboxService({
     if (whatsappQueue && Number(prefs.whatsapp) === 1 && categoryEnabled) {
       try {
         const user = await store.findUserById(recipient);
-        if (user?.phone_e164) {
+        if (user?.phone_e164 && !isTestPhone(user.phone_e164)) {
           const queueCategory =
             WHATSAPP_CATEGORY_BY_GROUP[category] || 'CUSTOMER_SUPPORT';
           await whatsappQueue.enqueue({

@@ -2,17 +2,30 @@
 ///
 /// Override at build time:
 ///   flutter build apk --dart-define=API_BASE=https://api.example.com
+
 const String kApiBaseUrl = String.fromEnvironment(
   'API_BASE',
-  defaultValue: 'https://ticker.acticossportsandevents.com',
+  defaultValue: 'http://192.168.1.169:5000',
 );
 
 /// Public web base used for share and invite links (no trailing slash).
 /// Override at build time: --dart-define=PUBLIC_BASE=https://example.com
 const String kPublicBaseUrl = String.fromEnvironment(
   'PUBLIC_BASE',
-  defaultValue: 'https://ticker.acticossportsandevents.com',
+  defaultValue: 'http://192.168.1.169:5000',
 );
+
+// const String kApiBaseUrl = String.fromEnvironment(
+//   'API_BASE',
+//   defaultValue: 'https://ticker.acticossportsandevents.com',
+// );
+
+// /// Public web base used for share and invite links (no trailing slash).
+// /// Override at build time: --dart-define=PUBLIC_BASE=https://example.com
+// const String kPublicBaseUrl = String.fromEnvironment(
+//   'PUBLIC_BASE',
+//   defaultValue: 'https://ticker.acticossportsandevents.com',
+// );
 
 /// Backend endpoints, baked into the app so there is nothing to configure.
 ///

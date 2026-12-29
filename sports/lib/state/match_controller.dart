@@ -5,6 +5,7 @@ import 'dart:async';
 import '../data/models.dart';
 import '../data/match_api.dart';
 import '../data/repository.dart';
+import '../data/scoring_results.dart';
 import '../domain/scoring_engine.dart';
 
 /// Drives one live match. Replays events through the pure engine on every
@@ -17,6 +18,19 @@ class MatchController extends ChangeNotifier {
 
   late final MatchApi _api = MatchApi(_repo);
   Timer? _syncTimer;
+  StreamSubscription<(String, SaveResult)>? _saves;
+
+  /// Shown while balls wait on this phone; empty when everything is saved.
+  String waiting = '';
+
+  /// Set once this phone may not score the match any more.
+  SaveResult? stopped;
+
+  void _onSaved(SaveResult result) {
+    waiting = result.state == SaveState.waiting ? result.message : '';
+    if (result.isStopped) stopped = result;
+    notifyListeners();
+  }
 
   final ScoringEngine _engine = const ScoringEngine();
 
@@ -51,6 +65,9 @@ class MatchController extends ChangeNotifier {
   }
 
   Future<void> load() async {
+    _saves ??= MatchApi.results
+        .where((result) => result.$1 == matchId)
+        .listen((result) => _onSaved(result.$2));
     match = await _repo.getMatch(matchId);
     if (match == null) {
       loading = false;
@@ -72,7 +89,7 @@ class MatchController extends ChangeNotifier {
       currentInnings = inningsList.last;
     }
     await _loadInnings();
-    if (match?.status == MatchStatus.live) _scheduleSync();
+    if (_repo.hasUnsaved(matchId)) _scheduleSync();
   }
 
   Future<void> _createFirstInnings() async {
@@ -257,7 +274,8 @@ class MatchController extends ChangeNotifier {
     _scheduleSync();
   }
 
-  Future<void> finishMatch() async {
+  /// Ends the match and reports whether the server has the result.
+  Future<SaveResult> finishMatch() async {
     final m = match!;
     final result = buildResultText();
     await _repo.upsertMatch(
@@ -273,7 +291,9 @@ class MatchController extends ChangeNotifier {
       resultText: result,
     );
     notifyListeners();
-    _scheduleSync();
+    return _api
+        .push(matchId)
+        .timeout(const Duration(seconds: 20), onTimeout: () => SaveResult.offline);
   }
 
   /// Push the score to the backend immediately after each ball.
@@ -286,7 +306,10 @@ class MatchController extends ChangeNotifier {
 
   @override
   void dispose() {
+    // A ball entered just before leaving still has to go out.
+    if (_syncTimer?.isActive ?? false) unawaited(_api.push(matchId));
     _syncTimer?.cancel();
+    unawaited(_saves?.cancel() ?? Future.value());
     super.dispose();
   }
 

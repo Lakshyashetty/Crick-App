@@ -774,6 +774,7 @@ export class ReplayEngine {
     const eventType = String(payload.eventType || '').toLowerCase();
     if (!['four', 'six', 'wicket'].includes(eventType)) return null;
     if (this.settings.autoHighlight === 'off') return null;
+    if (!this.activeBridge()) return null; // no video replay system connected
     const ballId = String(payload.ballId || '');
     const key = `${matchId}:${ballId || payload.seq || payload.at || ''}`;
     if (!ballId || this.autoSeen.has(key)) return null;

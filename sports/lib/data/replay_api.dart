@@ -2,8 +2,8 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
-import 'api.dart';
 import 'api_client.dart';
+import 'server_message.dart';
 
 /// Replay engine status returned by ActiScore.
 class ReplayStatus {
@@ -147,11 +147,6 @@ class ReplayApi {
     return base;
   }
 
-  Map<String, String> get _headers => {
-    'Content-Type': 'application/json',
-    'x-sync-key': kSyncKey,
-  };
-
   Future<Map<String, dynamic>> _json(
     String method,
     String path, {
@@ -159,18 +154,19 @@ class ReplayApi {
   }) async {
     final base = await _base();
     final uri = Uri.parse('$base/api$path');
-    late http.Response res;
-    if (method == 'POST') {
-      res = await http.post(uri, headers: _headers, body: jsonEncode(body ?? {}));
-    } else if (method == 'PATCH') {
-      res = await http.patch(uri, headers: _headers, body: jsonEncode(body ?? {}));
-    } else {
-      res = await http.get(uri, headers: _headers);
-    }
+    final res = await ApiClient.authorized(
+      (headers) => switch (method) {
+        'POST' => http.post(uri, headers: headers, body: jsonEncode(body ?? {})),
+        'PATCH' => http.patch(uri, headers: headers, body: jsonEncode(body ?? {})),
+        _ => http.get(uri, headers: headers),
+      },
+    );
     final decoded = res.body.isEmpty ? <String, dynamic>{} : jsonDecode(res.body);
     if (res.statusCode >= 400) {
-      final message = decoded is Map ? (decoded['error'] ?? decoded['message'] ?? 'Replay request failed') : 'Replay request failed';
-      throw ApiException(message.toString());
+      final error = decoded is Map
+          ? (decoded['error'] ?? decoded['message'])
+          : null;
+      throw ApiException(serverMessage(res.statusCode, error));
     }
     return decoded is Map<String, dynamic> ? decoded : <String, dynamic>{};
   }

@@ -10,6 +10,8 @@
   const SHOW_TICKER = params.get('ticker') !== '0';
   const ACCENT = params.get('accent');
   const MATCH_ID = (params.get('match') || '').trim();
+  // FOUR / SIX / OUT on screen; add ?events=0 to the link to turn it off.
+  const SHOW_EVENTS = params.get('events') !== '0';
 
   const $ = (id) => document.getElementById(id);
 
@@ -216,6 +218,160 @@
   function applyMatch(match) {
     lastMatch = match;
     renderBar(match);
+    celebrate(match);
+  }
+
+  const BURST = {
+    four: { word: 'FOUR', ghost: '4', kicker: 'Boundary · 4 runs', stat: 'Fours in innings', len: 3.8 },
+    six: { word: 'SIX', ghost: '6', kicker: 'Maximum · 6 runs', stat: 'Sixes in innings', len: 4.2 },
+    wicket: { word: 'OUT', ghost: 'W', kicker: 'Wicket', stat: 'Fall of wicket', len: 4.8 },
+  };
+  let ballSeen = null;
+  const ballsShown = [];
+  let burstTimer = null;
+  let burstHideTimer = null;
+
+  // Shows FOUR, SIX or OUT once for each new ball. The ball that was already
+  // on the board when the overlay opened, an undo and a correction are never
+  // shown again.
+  function celebrate(match) {
+    if (!match) return;
+    const ball = match.lastBall || null;
+    const seen = {
+      matchId: match.matchId,
+      innings: Number(match.inningsNumber || 1),
+      number: Number((ball && ball.number) || 0),
+      id: ball && ball.id ? String(ball.id) : '',
+      kind: (ball && ball.kind) || '',
+    };
+    const before = ballSeen;
+    ballSeen = seen;
+    // The ball on screen was undone: take its FOUR / SIX / OUT off at once.
+    if (playing && (seen.innings < playing.innings || (seen.innings === playing.innings && seen.number < playing.number))) {
+      stopBurst();
+    }
+    if (!SHOW_EVENTS || !before || before.matchId !== seen.matchId || !ball || !BURST[ball.kind]) return;
+    // A later ball, or a new ball in the place of an undone one when the
+    // undo itself never reached this screen.
+    const sameInnings = seen.innings === before.innings;
+    const replaced = sameInnings && seen.number === before.number && seen.id && seen.id !== before.id;
+    const newer = seen.innings > before.innings || (sameInnings && seen.number > before.number) || replaced;
+    if (!newer) return;
+    const id = ball.id ? String(ball.id) : `${seen.innings}:${seen.number}`;
+    if (ballsShown.includes(id)) return;
+    ballsShown.push(id);
+    if (ballsShown.length > 50) ballsShown.shift();
+    playing = { innings: seen.innings, number: seen.number };
+    showBurst(ball, match);
+  }
+
+  let playing = null;
+  function stopBurst() {
+    const el = $('eventFx');
+    clearTimeout(burstTimer);
+    playing = null;
+    if (el) {
+      el.classList.remove('play');
+      el.classList.add('hidden');
+    }
+  }
+
+  // Dark text on a light team colour, white on a dark one.
+  function inkOn(hex) {
+    const n = parseInt(String(hex).replace('#', '').slice(0, 6), 16);
+    if (Number.isNaN(n)) return '#ffffff';
+    const r = (n >> 16) & 255;
+    const g = (n >> 8) & 255;
+    const b = n & 255;
+    return 0.299 * r + 0.587 * g + 0.114 * b > 165 ? '#0b0f14' : '#ffffff';
+  }
+
+  function sparks(kind) {
+    const box = $('fxSparks');
+    if (!box) return;
+    const palette = {
+      six: ['#ffffff', '#ffe27a', '#ffc21a', '#ff9d00'],
+      four: ['#ffffff', '#9be7ff', '#00b2ff', '#4f7dff'],
+      wicket: ['#ffffff', '#ff8a8a', '#ff2d2d', '#ffd36b'],
+    }[kind];
+    const count = kind === 'six' ? 46 : kind === 'wicket' ? 34 : 28;
+    let html = '';
+    for (let i = 0; i < count; i += 1) {
+      const angle = Math.random() * Math.PI * 2;
+      const reach = (kind === 'four' ? 360 : 460) + Math.random() * 420;
+      // FOUR throws its sparks forward, the way the ball went.
+      const dx = kind === 'four' ? 200 + Math.random() * 760 : Math.cos(angle) * reach;
+      const dy = kind === 'four' ? (Math.random() - 0.5) * 520 : Math.sin(angle) * reach * 0.62;
+      const size = 6 + Math.random() * 14;
+      const shard = kind === 'wicket' && i % 2 === 0;
+      html +=
+        `<i class="${shard ? 'shard' : ''}" style="--dx:${dx.toFixed(0)}px;--dy:${dy.toFixed(0)}px;` +
+        `--rot:${(Math.random() * 720 - 360).toFixed(0)}deg;--s:${size.toFixed(0)}px;` +
+        `--c:${palette[i % palette.length]};--d:${(0.8 + Math.random() * 0.7).toFixed(2)}s;` +
+        `--delay:${(0.12 + Math.random() * 0.18).toFixed(2)}s"></i>`;
+    }
+    box.innerHTML = html;
+  }
+
+  function cardText(ball, match) {
+    const p = ball.player || {};
+    const score = match.score || {};
+    if (ball.kind === 'wicket') {
+      const figures = `${p.runs ?? 0} (${p.balls ?? 0})`;
+      return {
+        name: p.name || ball.dismissed || ball.batter || '',
+        line: [figures, ball.how].filter(Boolean).join('  ·  '),
+        stat: `${score.runs ?? 0}/${score.wickets ?? 0}`,
+        statLabel: `Fall of wicket · ${score.overs ?? '0.0'} ov`,
+      };
+    }
+    const bits = [`${p.runs ?? 0}* (${p.balls ?? 0})`];
+    if (p.fours) bits.push(`4s ${p.fours}`);
+    if (p.sixes) bits.push(`6s ${p.sixes}`);
+    return {
+      name: p.name || ball.batter || '',
+      line: bits.join('  ·  '),
+      stat: String(ball.kind === 'six' ? ball.inningsSixes ?? 1 : ball.inningsFours ?? 1),
+      statLabel: BURST[ball.kind].stat,
+    };
+  }
+
+  function showBurst(ball, match = lastMatch || {}) {
+    const el = $('eventFx');
+    if (!el) return;
+    const text = BURST[ball.kind];
+    const batIsA = match.battingTeamId === match.teamA?.id;
+    const batting = (batIsA ? match.teamA : match.teamB) || {};
+    const bowling = (batIsA ? match.teamB : match.teamA) || {};
+    // FOUR / SIX belong to the batting side, OUT to the bowling side.
+    const side = ball.kind === 'wicket' ? bowling : batting;
+    const teamHex = teamColor(side);
+    const card = cardText(ball, match);
+
+    el.style.setProperty('--team', teamHex);
+    el.style.setProperty('--fx-len', `${text.len}s`);
+    $('fxWord').textContent = text.word;
+    $('fxWord').dataset.text = text.word;
+    $('fxGlitch1').textContent = text.word;
+    $('fxGlitch2').textContent = text.word;
+    $('fxGhost').textContent = text.ghost;
+    $('fxKicker').textContent = text.kicker;
+    $('fxName').textContent = card.name;
+    $('fxLine').textContent = card.line;
+    $('fxStat').textContent = card.stat;
+    $('fxStatLabel').textContent = card.statLabel;
+    const crest = $('fxCrest');
+    crest.textContent = String(side.shortName || side.name || '').toUpperCase().slice(0, 4);
+    crest.style.color = inkOn(teamHex);
+    sparks(ball.kind);
+
+    // Restart every animation, also when two boundaries come back to back.
+    clearTimeout(burstTimer);
+    clearTimeout(burstHideTimer);
+    el.classList.remove('play', 'hidden', 'four', 'six', 'wicket');
+    void el.offsetWidth;
+    el.classList.add(ball.kind, 'play');
+    burstTimer = setTimeout(stopBurst, text.len * 1000 + 150);
   }
 
   function teamColor(team) {
@@ -266,6 +422,12 @@
 
   let liveSource = null;
   let liveSourceId = null;
+  // While the live stream is open it brings every ball, so the score is only
+  // asked for now and then. Each ask is a database read on the server.
+  let liveOpen = false;
+  let lastAsked = 0;
+  let tickerSoon = null;
+  let pushedAt = 0;
 
   function subscribeLive(matchId) {
     if (!matchId || liveSourceId === matchId) return;
@@ -280,20 +442,40 @@
       try { applyMatch(JSON.parse(ev.data)); } catch {}
     });
     es.addEventListener('ball', (ev) => {
+      pushedAt = Date.now();
       try { applyMatch(JSON.parse(ev.data)); } catch {}
+      tickerAfterBall();
     });
     es.addEventListener('team-intro', (ev) => {
       try { showTeamIntro(JSON.parse(ev.data)); } catch {}
     });
     es.addEventListener('team-intro-hide', hideTeamIntro);
+    es.onopen = () => {
+      liveOpen = true;
+    };
     es.onerror = () => {
-      // EventSource reconnects automatically; polling below is the fallback.
+      liveOpen = false;
+      // The browser retries a dropped stream by itself, but gives up for good
+      // when the server answers with an error (for example while it restarts,
+      // or before the match is saved). Then open a new stream shortly, so the
+      // overlay never needs a page refresh.
+      if (es.readyState === EventSource.CLOSED && liveSource === es) {
+        liveSource = null;
+        liveSourceId = null;
+        setTimeout(() => {
+          if (!liveSource) subscribeLive(matchId);
+        }, 3000);
+      }
     };
   }
 
   async function refreshLive() {
     if (PREVIEW) return;
+    // A pinned overlay with an open stream asks only every 30 seconds.
+    if (MATCH_ID && liveOpen && Date.now() - lastAsked < 30000) return;
+    lastAsked = Date.now();
     let match = null;
+    const asked = Date.now();
     if (MATCH_ID) {
       subscribeLive(MATCH_ID);
       match = await getJSON(`/api/live/${encodeURIComponent(MATCH_ID)}`);
@@ -302,7 +484,14 @@
       match = Array.isArray(data) && data.length ? data[0] : null;
       subscribeLive(match?.matchId);
     }
-    applyMatch(match);
+    // A ball that was pushed meanwhile is newer than this answer.
+    if (pushedAt < asked) applyMatch(match);
+  }
+
+  // The ticker shows the live score too: refresh it shortly after a ball.
+  function tickerAfterBall() {
+    clearTimeout(tickerSoon);
+    tickerSoon = setTimeout(refreshTickers, 1500);
   }
 
   async function refreshTickers() {
@@ -341,9 +530,27 @@
 
     let runs = 27;
     let balls = 11;
+    demo.lastBall = { id: 'demo-11', number: 11, kind: 'ball', batter: 'Sudipta' };
     setInterval(() => {
-      runs += [0, 1, 1, 2, 4, 6][Math.floor(Math.random() * 6)];
+      const pick = [0, 1, 1, 2, 4, 6, 4, 6, 'W'][Math.floor(Math.random() * 9)];
+      const hit = pick === 'W' ? 0 : pick;
+      runs += hit;
       balls += 1;
+      if (hit === 4) demo.fours = (demo.fours || 0) + 1;
+      if (hit === 6) demo.sixes = (demo.sixes || 0) + 1;
+      const striker = demo.batters[0];
+      demo.lastBall = {
+        id: `demo-${balls}`,
+        number: balls,
+        kind: pick === 'W' ? 'wicket' : hit === 6 ? 'six' : hit === 4 ? 'four' : 'ball',
+        runs: hit,
+        batter: striker.name,
+        dismissed: pick === 'W' ? striker.name : '',
+        how: pick === 'W' ? 'c Rahul b Rohit' : '',
+        player: { name: striker.name, runs: striker.runs + hit, balls: striker.balls + 1, fours: 2, sixes: demo.sixes || 0 },
+        inningsFours: demo.fours || 0,
+        inningsSixes: demo.sixes || 0,
+      };
       demo.score = {
         runs,
         wickets: 0,
@@ -364,6 +571,6 @@
     refreshLive();
     refreshTickers();
     setInterval(refreshLive, 3000);
-    setInterval(refreshTickers, 5000);
+    setInterval(refreshTickers, 15000);
   }
 })();

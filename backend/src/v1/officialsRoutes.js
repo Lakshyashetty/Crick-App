@@ -37,6 +37,8 @@ function publicNotification(row) {
     id: row.id,
     type: row.type,
     entityId: row.entity_id || null,
+    title: row.title || '',
+    message: row.message || '',
     actorId: row.actor_id || null,
     isRead: Boolean(row.is_read),
     createdAt: Number(row.created_at || 0),

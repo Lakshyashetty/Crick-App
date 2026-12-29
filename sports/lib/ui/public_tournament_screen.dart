@@ -1,15 +1,30 @@
 import 'package:flutter/material.dart';
 
+import '../data/fixture.dart';
 import '../data/v1_api.dart';
+import '../data/v1_auth_retry.dart';
 import '../state/app_state.dart';
+import 'contact_players_screen.dart';
+import 'fixture_list.dart';
+import 'points_breakdown_sheet.dart';
+import 'registration_status_screen.dart';
 import 'theme.dart';
+import 'widgets.dart';
 
 /// Public tournament page opened from a shared link (`/t/<id>`): details,
 /// team registration (verified accounts), published fixtures and standings.
 class PublicTournamentScreen extends StatefulWidget {
-  const PublicTournamentScreen({super.key, required this.tournamentId, this.v1Api});
+  const PublicTournamentScreen({
+    super.key,
+    required this.tournamentId,
+    this.v1Api,
+    this.initialTab = 'info',
+  });
 
   final String tournamentId;
+
+  /// 'info', 'teams', 'fixtures', 'standings', 'rules' or 'announcements'.
+  final String initialTab;
   final V1Api? v1Api;
 
   @override
@@ -26,16 +41,28 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
   Map<String, dynamic>? _tournament;
   List<Map<String, dynamic>> _fixtures = [];
   List<Map<String, dynamic>> _standings = [];
+  Map<String, dynamic> _rules = const {};
+  List<Map<String, dynamic>> _announcements = [];
+  List<Map<String, dynamic>> _publicTeams = [];
   List<Map<String, dynamic>> _myTeams = [];
   List<Map<String, dynamic>> _teamPlayers = [];
+
+  /// Players of the team who do not play this tournament.
+  final Set<String> _leftOut = {};
   String? _selectedTeamId;
   String _playerRole = 'batter';
-  Map<String, dynamic>? _registration;
+
+  /// Current entry of each of the user's teams, by team id.
+  Map<String, Map<String, dynamic>> _entries = const {};
+
+  /// True once teams and entries are loaded, so no wrong form flashes up.
+  bool _entriesReady = false;
   bool _loading = true;
   bool _regBusy = false;
+  bool _alreadyRegistered = false;
   String? _error;
   String? _regError;
-  String _tab = 'info';
+  late String _tab = widget.initialTab;
 
   @override
   void initState() {
@@ -64,7 +91,14 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
         _tournament = data;
         _loading = false;
       });
-      await Future.wait([_loadFixtures(), _loadStandings(), _loadTeams()]);
+      await Future.wait([
+        _loadFixtures(),
+        _loadStandings(),
+        _loadRules(),
+        _loadTeams(),
+        _loadAnnouncements(),
+        _loadPublicTeams(),
+      ]);
     } on V1ApiException catch (error) {
       if (!mounted) return;
       setState(() {
@@ -100,12 +134,44 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
     }
   }
 
+  Future<void> _loadRules() async {
+    try {
+      final rules = await _api.fetchTournamentRules(widget.tournamentId);
+      if (mounted) setState(() => _rules = rules);
+    } catch (_) {
+      // Rules are optional; defaults apply when unavailable.
+    }
+  }
+
+  Future<void> _loadAnnouncements() async {
+    try {
+      final items = await _api.fetchPublicTournamentAnnouncements(widget.tournamentId);
+      if (mounted) setState(() => _announcements = items);
+    } catch (_) {
+      // Announcements are optional; the page still shows tournament details.
+    }
+  }
+
+  Future<void> _loadPublicTeams() async {
+    try {
+      final items = await _api.fetchPublicTournamentTeams(widget.tournamentId);
+      if (mounted) setState(() => _publicTeams = items);
+    } catch (_) {
+      // Team list is optional.
+    }
+  }
+
   Future<void> _loadTeams() async {
     if (!mounted) return;
-    final token = AppScope.of(context).accessToken;
-    if (token.isEmpty) return;
+    final app = AppScope.of(context);
+    if (app.accessToken.isEmpty) return;
     try {
-      final teams = await _api.listMyTeams(token);
+      final entriesJob = _loadEntries();
+      final teams = await withV1AuthRetry(
+        app,
+        (token) => _api.listMyTeams(token),
+      );
+      await entriesJob;
       if (!mounted) return;
       setState(() {
         _myTeams = teams;
@@ -113,9 +179,54 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
           _selectedTeamId = teams.first['id']?.toString();
         }
       });
-      if (_selectedTeamId != null) await _loadTeamPlayers();
+      if (!_entries.containsKey(_selectedTeamId)) await _loadTeamPlayers();
     } catch (_) {
       // Signed out / session expired: registration panel explains what to do.
+    } finally {
+      if (mounted) setState(() => _entriesReady = true);
+    }
+  }
+
+  /// A captain who comes back sees the entry, not an empty form.
+  Future<void> _loadEntries() async {
+    try {
+      final items = await withV1AuthRetry(
+        AppScope.of(context),
+        (token) => _api.fetchMyEntries(token, widget.tournamentId),
+      );
+      if (!mounted) return;
+      setState(() {
+        _entries = {
+          for (final entry in items)
+            if (entry['canManage'] == true &&
+                const [
+                  'submitted',
+                  'approved',
+                  'waitlisted',
+                ].contains(entry['status']))
+              entry['teamId'].toString(): entry,
+        };
+        // Start with the team that has already entered.
+        if (_entries.isNotEmpty && !_entries.containsKey(_selectedTeamId)) {
+          _selectedTeamId = _entries.keys.first;
+        }
+      });
+    } catch (_) {
+      // Submitting again still reports an existing entry.
+    }
+  }
+
+  Future<void> _openStatus() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) =>
+            RegistrationStatusScreen(tournamentId: widget.tournamentId),
+      ),
+    );
+    if (!mounted) return;
+    await _loadEntries();
+    if (mounted && !_entries.containsKey(_selectedTeamId)) {
+      await _loadTeamPlayers();
     }
   }
 
@@ -124,7 +235,8 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
     if (teamId == null) return;
     try {
       final team = await _api.fetchTeam(teamId);
-      if (!mounted) return;
+      // Another team may have been chosen while this one was loading.
+      if (!mounted || teamId != _selectedTeamId) return;
       final players = team['players'];
       setState(() {
         _teamPlayers = players is List
@@ -132,14 +244,16 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
             : [];
       });
     } catch (_) {
-      if (mounted) setState(() => _teamPlayers = []);
+      if (mounted && teamId == _selectedTeamId) {
+        setState(() => _teamPlayers = []);
+      }
     }
   }
 
   Future<void> _createTeam() async {
-    final token = AppScope.of(context).accessToken;
+    final app = AppScope.of(context);
     final name = _teamName.text.trim();
-    if (token.isEmpty || name.length < 2) {
+    if (app.accessToken.isEmpty || name.length < 2) {
       setState(() => _regError = 'Enter a team name (at least 2 characters).');
       return;
     }
@@ -148,15 +262,21 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
       _regError = null;
     });
     try {
-      final created = await _api.createTeam(
-        accessToken: token,
-        name: name,
-        shortName: _teamShort.text.trim(),
+      final created = await withV1AuthRetry(
+        app,
+        (token) => _api.createTeam(
+          accessToken: token,
+          name: name,
+          shortName: _teamShort.text.trim(),
+        ),
       );
       if (!mounted) return;
       _teamName.clear();
       _teamShort.clear();
-      final teams = await _api.listMyTeams(token);
+      final teams = await withV1AuthRetry(
+        app,
+        (token) => _api.listMyTeams(token),
+      );
       if (!mounted) return;
       setState(() {
         _myTeams = teams;
@@ -181,10 +301,10 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
   }
 
   Future<void> _addPlayer() async {
-    final token = AppScope.of(context).accessToken;
+    final app = AppScope.of(context);
     final teamId = _selectedTeamId;
     final name = _playerName.text.trim();
-    if (token.isEmpty || teamId == null || name.isEmpty) {
+    if (app.accessToken.isEmpty || teamId == null || name.isEmpty) {
       setState(() => _regError = 'Enter a player name.');
       return;
     }
@@ -193,11 +313,14 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
       _regError = null;
     });
     try {
-      await _api.addTeamPlayer(
-        accessToken: token,
-        teamId: teamId,
-        name: name,
-        role: _playerRole,
+      await withV1AuthRetry(
+        app,
+        (token) => _api.addTeamPlayer(
+          accessToken: token,
+          teamId: teamId,
+          name: name,
+          role: _playerRole,
+        ),
       );
       if (!mounted) return;
       _playerName.clear();
@@ -218,23 +341,61 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
     }
   }
 
-  Future<void> _submitRegistration() async {
-    final token = AppScope.of(context).accessToken;
+  List<String> get _chosen => [
+    for (final player in _teamPlayers)
+      if (!_leftOut.contains(player['id'].toString())) player['id'].toString(),
+  ];
+
+  String get _squadHint {
+    if (_teamPlayers.length < 2) return 'Add at least 2 players.';
+    if (_chosen.length < 2) return 'Choose at least 2 players.';
+    if (_chosen.length > 30) return 'Choose 30 players or fewer.';
+    return 'Ready to register.';
+  }
+
+  Future<void> _addFromContacts() async {
     final teamId = _selectedTeamId;
-    if (token.isEmpty || teamId == null) return;
+    if (teamId == null) return;
+    final team = _myTeams.firstWhere(
+      (t) => t['id']?.toString() == teamId,
+      orElse: () => const {},
+    );
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => ContactPlayersScreen(
+          teamId: teamId,
+          teamName: team['name']?.toString() ?? 'your team',
+          squad: {
+            for (final player in _teamPlayers)
+              player['id'].toString(): player['name']?.toString() ?? '',
+          },
+        ),
+      ),
+    );
+    if (mounted) await _loadTeamPlayers();
+  }
+
+  Future<void> _submitRegistration() async {
+    final app = AppScope.of(context);
+    final teamId = _selectedTeamId;
+    if (app.accessToken.isEmpty || teamId == null) return;
     setState(() {
       _regBusy = true;
       _regError = null;
     });
     try {
-      final reg = await _api.submitTournamentRegistration(
-        accessToken: token,
-        tournamentId: widget.tournamentId,
-        teamId: teamId,
+      final reg = await withV1AuthRetry(
+        app,
+        (token) => _api.submitTournamentRegistration(
+          accessToken: token,
+          tournamentId: widget.tournamentId,
+          teamId: teamId,
+          playerIds: _chosen,
+        ),
       );
       if (!mounted) return;
       setState(() {
-        _registration = reg;
+        _entries = {..._entries, teamId: reg};
         _regBusy = false;
       });
       await _loadStandings();
@@ -242,6 +403,7 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
       if (!mounted) return;
       setState(() {
         _regBusy = false;
+        _alreadyRegistered = error.code == 'ALREADY_REGISTERED';
         _regError = error.code == 'ALREADY_REGISTERED'
             ? 'This team already has an active registration.'
             : error.code == 'REGISTRATION_CLOSED'
@@ -266,12 +428,15 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
     return '${d.day} ${months[d.month - 1]} ${d.year}, $hh:$mm';
   }
 
+  /// Tournament dates are whole days, so no clock time.
+  String _day(Object? ms) => _date((ms as num?)?.toInt()).split(',').first;
+
   String _range(Map<String, dynamic> t) {
-    final start = _date((t['startDate'] as num?)?.toInt());
-    final end = _date((t['endDate'] as num?)?.toInt());
+    final start = _day(t['startDate']);
+    final end = _day(t['endDate']);
     if (start.isEmpty && end.isEmpty) return 'Dates to be announced';
     if (end.isEmpty || end == start) return start;
-    return '${_date((t['startDate'] as num?)?.toInt())} – $end';
+    return '$start – $end';
   }
 
   String _teamLabel(dynamic team, String fallback) {
@@ -284,8 +449,10 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
   }
 
   Widget _fact(String label, String value) {
+    // Screen minus page and card padding and the gap, split in two.
+    final width = (MediaQuery.sizeOf(context).width - 32 - 34 - 10) / 2;
     return Container(
-      width: 150,
+      width: width.clamp(120, 240).toDouble(),
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
         border: Border.all(color: AppColors.iosHairline),
@@ -359,6 +526,15 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
               _fact('Format', '${t['category'] ?? 'OPEN'} · ${t['ballType'] ?? ''}'),
               _fact('Pitch', t['pitchType']?.toString() ?? '—'),
               _fact('Approved / slots', '${t['approvedCount'] ?? 0} · $slots'),
+              if (t['registrationClosesAt'] is num)
+                _fact(
+                  'Last date for entries',
+                  formatLastDate(
+                    DateTime.fromMillisecondsSinceEpoch(
+                      (t['registrationClosesAt'] as num).toInt(),
+                    ),
+                  ),
+                ),
             ],
           ),
           if (t['state'] == 'draft') ...[
@@ -371,23 +547,232 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
   }
 
   Widget _tabs() {
-    final tabs = [('info', 'Info'), ('fixtures', 'Fixtures'), ('standings', 'Standings')];
-    return Row(
-      children: [
-        for (final entry in tabs)
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 3),
+    final tabs = [
+      ('info', 'Info'),
+      ('teams', 'Teams'),
+      ('fixtures', 'Fixtures'),
+      ('standings', 'Standings'),
+      ('rules', 'Rules'),
+      ('announcements', 'Announcements'),
+    ];
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        children: [
+          for (final entry in tabs)
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
               child: ChoiceChip(
                 label: Text(entry.$2),
                 selected: _tab == entry.$1,
                 onSelected: (_) => setState(() => _tab = entry.$1),
               ),
             ),
+        ],
+      ),
+    );
+  }
+
+  Widget _publicTeamsList() {
+    if (_publicTeams.isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.all(20),
+        child: Text(
+          'No approved teams yet. Teams appear here after the organiser approves their registration.',
+          textAlign: TextAlign.center,
+          style: TextStyle(fontSize: 13, color: AppColors.textMuted),
+        ),
+      );
+    }
+    final scheme = Theme.of(context).colorScheme;
+    return Column(
+      children: [
+        for (final entry in _publicTeams)
+          Container(
+            margin: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: scheme.surfaceContainer,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: scheme.outlineVariant),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        entry['team'] is Map
+                            ? (entry['team']['name']?.toString() ?? 'Team')
+                            : 'Team',
+                        style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+                      ),
+                    ),
+                    Text(
+                      '${(entry['roster'] as List?)?.length ?? 0} players',
+                      style: const TextStyle(fontSize: 11, color: AppColors.textMuted),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final player in (entry['roster'] as List?) ?? const [])
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: AppColors.iosCardElevated,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          player is Map
+                              ? '${player['name'] ?? 'Player'}${(player['role']?.toString().isNotEmpty ?? false) ? ' · ${playerRoleLabel(player['role'])}' : ''}'
+                              : '$player',
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ),
           ),
       ],
     );
   }
+
+  Widget _announcementsList() {
+    if (_announcements.isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.all(20),
+        child: Text(
+          'No announcements published yet.',
+          textAlign: TextAlign.center,
+          style: TextStyle(fontSize: 13, color: AppColors.textMuted),
+        ),
+      );
+    }
+    final scheme = Theme.of(context).colorScheme;
+    String categoryLabel(String value) => value
+        .split('_')
+        .map((word) => word.isEmpty ? word : '${word[0].toUpperCase()}${word.substring(1)}')
+        .join(' ');
+    return Column(
+      children: [
+        for (final item in _announcements)
+          Container(
+            margin: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: scheme.surfaceContainer,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: item['pinned'] == true
+                    ? AppColors.teal.withValues(alpha: 0.6)
+                    : scheme.outlineVariant,
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    if (item['pinned'] == true)
+                      const Padding(
+                        padding: EdgeInsets.only(right: 6),
+                        child: Icon(Icons.push_pin_rounded, size: 15, color: AppColors.teal),
+                      ),
+                    Expanded(
+                      child: Text(
+                        item['title']?.toString() ?? 'Announcement',
+                        style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  [
+                    categoryLabel(item['category']?.toString() ?? 'general'),
+                    if ((item['publishedAt'] as num?) != null)
+                      _date((item['publishedAt'] as num).toInt()),
+                  ].join(' · '),
+                  style: const TextStyle(fontSize: 10.5, color: AppColors.textMuted),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  item['message']?.toString() ?? '',
+                  style: const TextStyle(fontSize: 12.5, height: 1.45),
+                ),
+                if ((item['imageUrl']?.toString().isNotEmpty ?? false)) ...[
+                  const SizedBox(height: 8),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(10),
+                    child: Image.network(
+                      item['imageUrl'].toString(),
+                      height: 140,
+                      width: double.infinity,
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  /// What happens next, in the words the captain needs.
+  String _submittedText(Map<String, dynamic> reg) {
+    final missing = pendingPlayers(reg).length;
+    if (missing > 0) {
+      return 'Your team is on the waiting list. $missing player${missing == 1 ? '' : 's'} still need${missing == 1 ? 's' : ''} to register on ActiScore. Send them their links, and your entry goes to the organiser once everyone has joined.';
+    }
+    if (reg['status'] == 'waitlisted') return registrationMessage(reg);
+    if (reg['status'] == 'approved') return registrationMessage(reg);
+    return 'Registration submitted · status: ${reg['status'] ?? 'submitted'}. The organiser will review your squad.';
+  }
+
+  Widget _statusButton(String label) => Padding(
+    padding: const EdgeInsets.only(top: 10),
+    child: OutlinedButton(
+      onPressed: _openStatus,
+      child: Text(label),
+    ),
+  );
+
+  Widget _teamPicker() => DropdownButtonFormField<String>(
+    initialValue: _myTeams.any((t) => t['id'] == _selectedTeamId)
+        ? _selectedTeamId
+        : _myTeams.first['id']?.toString(),
+    isExpanded: true,
+    items: [
+      for (final team in _myTeams)
+        DropdownMenuItem(
+          value: team['id']?.toString(),
+          child: Text(
+            '${team['name']} (${team['shortName']})',
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+    ],
+    onChanged: _regBusy
+        ? null
+        : (value) async {
+            setState(() {
+              _selectedTeamId = value;
+              _teamPlayers = [];
+              _regError = null;
+              _alreadyRegistered = false;
+            });
+            await _loadTeamPlayers();
+          },
+    decoration: const InputDecoration(labelText: 'Team'),
+  );
 
   Widget _registrationCard() {
     final t = _tournament!;
@@ -399,7 +784,11 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
       const SizedBox(height: 6),
     ];
 
-    if (_registration != null) {
+    final entry = _entries[_selectedTeamId];
+    if (entry != null) {
+      if (_myTeams.length > 1) {
+        children.addAll([_teamPicker(), const SizedBox(height: 10)]);
+      }
       children.add(
         Container(
           padding: const EdgeInsets.all(12),
@@ -408,9 +797,23 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
             borderRadius: BorderRadius.circular(12),
           ),
           child: Text(
-            'Registration submitted · status: ${_registration!['status'] ?? 'submitted'}. The organiser will review your squad.',
+            _submittedText(entry),
             style: const TextStyle(fontSize: 12.5, color: AppColors.onResultTealContainer),
           ),
+        ),
+      );
+      children.add(
+        _statusButton(
+          pendingPlayers(entry).isEmpty
+              ? 'View registration'
+              : 'Send links to players',
+        ),
+      );
+    } else if (token.isNotEmpty && !_entriesReady) {
+      children.add(
+        const Padding(
+          padding: EdgeInsets.symmetric(vertical: 18),
+          child: Center(child: CircularProgressIndicator()),
         ),
       );
     } else if (!open) {
@@ -432,28 +835,34 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
         children.addAll([
           Text('No teams yet. Create one to register:', style: TextStyle(fontSize: 12.5, color: scheme.onSurfaceVariant)),
           const SizedBox(height: 8),
+          TextField(
+            controller: _teamName,
+            maxLength: 60,
+            textCapitalization: TextCapitalization.words,
+            decoration: const InputDecoration(
+              labelText: 'Team name',
+              counterText: '',
+            ),
+          ),
+          const SizedBox(height: 8),
           Row(
             children: [
-              Expanded(
-                flex: 3,
-                child: TextField(
-                  controller: _teamName,
-                  decoration: const InputDecoration(labelText: 'Team name'),
-                ),
-              ),
-              const SizedBox(width: 8),
               Expanded(
                 child: TextField(
                   controller: _teamShort,
                   maxLength: 6,
-                  decoration: const InputDecoration(labelText: 'Short', counterText: ''),
+                  textCapitalization: TextCapitalization.characters,
+                  decoration: const InputDecoration(
+                    labelText: 'Short name, e.g. CSK',
+                    counterText: '',
+                  ),
                 ),
               ),
               const SizedBox(width: 8),
               FilledButton(
                 style: FilledButton.styleFrom(
-                  minimumSize: const Size(64, 46),
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  minimumSize: const Size(88, 46),
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
                 ),
                 onPressed: _regBusy ? null : _createTeam,
                 child: const Text('Create'),
@@ -462,42 +871,21 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
           ),
         ]);
       } else {
-        final selected = _myTeams.any((t) => t['id'] == _selectedTeamId)
-            ? _selectedTeamId
-            : _myTeams.first['id'];
         children.addAll([
-          DropdownButtonFormField<String>(
-            initialValue: selected,
-            items: [
-              for (final team in _myTeams)
-                DropdownMenuItem(
-                  value: team['id']?.toString(),
-                  child: Text('${team['name']} (${team['shortName']})'),
-                ),
-            ],
-            onChanged: _regBusy
-                ? null
-                : (value) async {
-                    setState(() {
-                      _selectedTeamId = value;
-                      _teamPlayers = [];
-                      _regError = null;
-                    });
-                    await _loadTeamPlayers();
-                  },
-            decoration: const InputDecoration(labelText: 'Team'),
-          ),
+          _teamPicker(),
           const SizedBox(height: 10),
           Row(
             children: [
               Text(
-                'Squad (${_teamPlayers.length})',
+                _chosen.length == _teamPlayers.length
+                    ? 'Squad (${_teamPlayers.length})'
+                    : 'Squad (${_chosen.length} of ${_teamPlayers.length})',
                 style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
               ),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  _teamPlayers.length < 2 ? 'Add at least 2 players.' : 'Ready to register.',
+                  _squadHint,
                   style: const TextStyle(fontSize: 11.5, color: AppColors.textMuted),
                 ),
               ),
@@ -505,29 +893,42 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
           ),
           const SizedBox(height: 6),
           for (final player in _teamPlayers)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 3),
-              child: Row(
-                children: [
-                  Expanded(child: Text(player['name']?.toString() ?? 'Player')),
-                  Text(
-                    player['role']?.toString() ?? '',
-                    style: const TextStyle(fontSize: 11, color: AppColors.textMuted),
-                  ),
-                ],
+            Material(
+              type: MaterialType.transparency,
+              child: CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                visualDensity: VisualDensity.compact,
+                controlAffinity: ListTileControlAffinity.leading,
+                value: !_leftOut.contains(player['id'].toString()),
+                onChanged: _regBusy
+                    ? null
+                    : (plays) => setState(() {
+                        final id = player['id'].toString();
+                        plays == true ? _leftOut.remove(id) : _leftOut.add(id);
+                      }),
+                title: Text(player['name']?.toString() ?? 'Player'),
+                secondary: Text(
+                  playerRoleLabel(player['role']),
+                  style: const TextStyle(fontSize: 11, color: AppColors.textMuted),
+                ),
               ),
             ),
           const SizedBox(height: 8),
+          TextField(
+            controller: _playerName,
+            maxLength: 80,
+            textCapitalization: TextCapitalization.words,
+            decoration: const InputDecoration(
+              labelText: 'Add player name',
+              counterText: '',
+            ),
+          ),
+          const SizedBox(height: 8),
           Row(
             children: [
-              Expanded(
-                child: TextField(
-                  controller: _playerName,
-                  decoration: const InputDecoration(labelText: 'Add player name'),
-                ),
-              ),
-              const SizedBox(width: 8),
-              DropdownButton<String>(
+              Expanded(child: DropdownButton<String>(
+                isExpanded: true,
                 value: _playerRole,
                 items: const [
                   DropdownMenuItem(value: 'batter', child: Text('Batter')),
@@ -536,23 +937,34 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
                   DropdownMenuItem(value: 'wicketKeeper', child: Text('Keeper')),
                 ],
                 onChanged: _regBusy ? null : (v) => setState(() => _playerRole = v ?? 'batter'),
-              ),
+              )),
               const SizedBox(width: 8),
               OutlinedButton(
                 style: OutlinedButton.styleFrom(
-                  minimumSize: const Size(56, 46),
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  minimumSize: const Size(88, 46),
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
                 ),
                 onPressed: _regBusy ? null : _addPlayer,
                 child: const Text('Add'),
               ),
             ],
           ),
+          const SizedBox(height: 4),
+          TextButton.icon(
+            onPressed: _regBusy ? null : _addFromContacts,
+            icon: const Icon(Icons.contacts_outlined, size: 18),
+            label: const Text('Add from contacts'),
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Every player needs their own ActiScore account. After you submit, you get a link for each player who has not registered yet.',
+            style: TextStyle(fontSize: 11.5, height: 1.4, color: AppColors.textMuted),
+          ),
           const SizedBox(height: 12),
           SizedBox(
             height: 48,
             child: FilledButton(
-              onPressed: (_regBusy || _teamPlayers.length < 2 || _selectedTeamId == null)
+              onPressed: (_regBusy || _chosen.length < 2 || _chosen.length > 30 || _selectedTeamId == null)
                   ? null
                   : _submitRegistration,
               child: Text(_regBusy ? 'Working…' : 'Submit registration'),
@@ -565,6 +977,7 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
       children.addAll([
         const SizedBox(height: 8),
         Text(_regError!, style: const TextStyle(fontSize: 12, color: AppColors.red)),
+        if (_alreadyRegistered) _statusButton('View registration'),
       ]);
     }
     return Container(
@@ -589,55 +1002,113 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
         ),
       );
     }
+    return FixtureSections(
+      fixtures: _fixtures.map(Fixture.fromJson).toList(),
+      onTap: (fixture) => openFixtureScorecard(context, fixture),
+    );
+  }
+
+  Widget _rulesCard() {
+    if (_rules.isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.all(20),
+        child: Text(
+          'Standard points rules apply: Win 2 pts · Tie 1 pt · No result 1 pt · Loss 0 pts.',
+          textAlign: TextAlign.center,
+          style: TextStyle(fontSize: 13, color: AppColors.textMuted),
+        ),
+      );
+    }
     final scheme = Theme.of(context).colorScheme;
-    return Column(
-      children: [
-        for (final fx in _fixtures)
-          Container(
-            margin: const EdgeInsets.only(bottom: 10),
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: scheme.surfaceContainer,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: scheme.outlineVariant),
+    final win = _rules['pointsWin'] ?? 2;
+    final tie = _rules['pointsTie'] ?? 1;
+    final noResult = _rules['pointsNoResult'] ?? 1;
+    final loss = _rules['pointsLoss'] ?? 0;
+    final order = (_rules['tieBreakOrder'] as List?)?.map((e) => '$e').toList() ?? const [];
+    final bonusMatches = [
+      for (final fixture in _fixtures.map(Fixture.fromJson))
+        if (fixture.bonusEligible)
+          '${fixture.sideName(first: true)} vs ${fixture.sideName(first: false)}',
+    ];
+    Widget fact(String label, String value) => Expanded(
+      child: Container(
+        margin: const EdgeInsets.only(right: 8),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainer,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: scheme.outlineVariant),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(label, style: const TextStyle(fontSize: 10.5, color: AppColors.textMuted)),
+            const SizedBox(height: 4),
+            Text(
+              value,
+              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: AppColors.teal),
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        fx['round']?.toString() ?? 'Fixture',
-                        style: const TextStyle(fontSize: 11.5, color: AppColors.textMuted),
-                      ),
-                    ),
-                    Text(
-                      fx['status']?.toString() ?? '',
-                      style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
-                    ),
-                  ],
+          ],
+        ),
+      ),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: scheme.surfaceContainer,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: scheme.outlineVariant),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Points rules',
+                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Points awarded in the tournament points table.',
+                style: TextStyle(fontSize: 11.5, color: AppColors.textMuted),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  fact('Win', '$win pts'),
+                  fact('Tie', '$tie pt${tie == 1 ? '' : 's'}'),
+                  fact('No result', '$noResult pt${noResult == 1 ? '' : 's'}'),
+                  fact('Loss', '$loss pt${loss == 1 ? '' : 's'}'),
+                ],
+              ),
+              if (_rules['bonusEnabled'] == true) ...[
+                const SizedBox(height: 12),
+                Text(
+                  'Bonus: the winner of a bonus match gets ${_rules['bonusPoints'] ?? 1} extra. '
+                  'A tie or no result gives no bonus.',
+                  style: const TextStyle(fontSize: 12.5, height: 1.4),
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  fx['teamB'] == null
-                      ? '${_teamLabel(fx['teamA'], 'TBD')} — ${(fx['placeholder']?.toString().isNotEmpty ?? false) ? fx['placeholder'] : 'BYE'}'
-                      : '${_teamLabel(fx['teamA'], 'TBD')} vs ${_teamLabel(fx['teamB'], 'TBD')}',
-                  style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+                  bonusMatches.isEmpty
+                      ? 'The organiser has not chosen a bonus match yet.'
+                      : 'Bonus matches: ${bonusMatches.join(', ')}',
+                  style: const TextStyle(fontSize: 11.5, color: AppColors.textMuted),
                 ),
-                if ((fx['scheduledAt'] as num?) != null || (fx['venue']?.toString().isNotEmpty ?? false)) ...[
-                  const SizedBox(height: 4),
-                  Text(
-                    [
-                      if ((fx['scheduledAt'] as num?) != null) _date((fx['scheduledAt'] as num).toInt()),
-                      if (fx['venue']?.toString().isNotEmpty ?? false) fx['venue'].toString(),
-                    ].join(' · '),
-                    style: const TextStyle(fontSize: 12, color: AppColors.textMuted),
-                  ),
-                ],
               ],
-            ),
+              if (order.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text(
+                  'Tie-break order: ${order.map((e) => e.toString().replaceAll('_', ' ')).join(' → ')}',
+                  style: const TextStyle(fontSize: 11.5, color: AppColors.textMuted),
+                ),
+              ],
+            ],
           ),
+        ),
       ],
     );
   }
@@ -676,40 +1147,44 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
           ),
           const Divider(height: 14),
           for (final row in _standings)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 4),
-              child: Row(
-                children: [
-                  SizedBox(
-                    width: 26,
-                    child: Text(
-                      '${row['position'] ?? ''}',
-                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-                    ),
-                  ),
-                  Expanded(
-                    child: Text(
-                      _teamLabel(
-                        {'name': row['teamName'], 'shortName': row['shortName']},
-                        row['teamName']?.toString() ?? 'Team',
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => showPointsBreakdown(context, row),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 26,
+                      child: Text(
+                        '${row['position'] ?? ''}',
+                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
                       ),
-                      style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
-                      overflow: TextOverflow.ellipsis,
                     ),
-                  ),
-                  SizedBox(width: 28, child: Text('${row['played'] ?? 0}', textAlign: TextAlign.center, style: const TextStyle(fontSize: 12))),
-                  SizedBox(width: 28, child: Text('${row['won'] ?? 0}', textAlign: TextAlign.center, style: const TextStyle(fontSize: 12))),
-                  SizedBox(width: 28, child: Text('${row['lost'] ?? 0}', textAlign: TextAlign.center, style: const TextStyle(fontSize: 12))),
-                  SizedBox(width: 34, child: Text('${row['points'] ?? 0}', textAlign: TextAlign.center, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800))),
-                  SizedBox(
-                    width: 54,
-                    child: Text(
-                      row['nrrText']?.toString() ?? '0.000',
-                      textAlign: TextAlign.right,
-                      style: const TextStyle(fontSize: 11.5, fontFamily: AppFonts.mono),
+                    Expanded(
+                      child: Text(
+                        _teamLabel(
+                          {'name': row['teamName'], 'shortName': row['shortName']},
+                          row['teamName']?.toString() ?? 'Team',
+                        ),
+                        style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+                        overflow: TextOverflow.ellipsis,
+                      ),
                     ),
-                  ),
-                ],
+                    SizedBox(width: 28, child: Text('${row['played'] ?? 0}', textAlign: TextAlign.center, style: const TextStyle(fontSize: 12))),
+                    SizedBox(width: 28, child: Text('${row['won'] ?? 0}', textAlign: TextAlign.center, style: const TextStyle(fontSize: 12))),
+                    SizedBox(width: 28, child: Text('${row['lost'] ?? 0}', textAlign: TextAlign.center, style: const TextStyle(fontSize: 12))),
+                    SizedBox(width: 34, child: Text('${row['points'] ?? 0}', textAlign: TextAlign.center, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800))),
+                    SizedBox(
+                      width: 54,
+                      child: Text(
+                        row['nrrText']?.toString() ?? '0.000',
+                        textAlign: TextAlign.right,
+                        style: const TextStyle(fontSize: 11.5, fontFamily: AppFonts.mono),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
         ],
@@ -749,8 +1224,11 @@ class _PublicTournamentScreenState extends State<PublicTournamentScreen> {
                     _tabs(),
                     const SizedBox(height: 12),
                     if (_tab == 'info') _registrationCard(),
+                    if (_tab == 'teams') _publicTeamsList(),
                     if (_tab == 'fixtures') _fixturesList(),
                     if (_tab == 'standings') _standingsTable(),
+                    if (_tab == 'rules') _rulesCard(),
+                    if (_tab == 'announcements') _announcementsList(),
                   ],
                 ),
               ),

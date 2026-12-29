@@ -4,16 +4,18 @@ import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../data/api.dart';
-import '../data/discovery_api.dart';
 import '../state/app_state.dart';
 import 'blocked_accounts_screen.dart';
+import 'coming_soon.dart';
 import 'connections_screen.dart';
 import 'cricket_profile_screen.dart';
 import 'discover_screen.dart';
 import 'discovery_settings_screen.dart';
+import 'edit_profile_sheet.dart';
 import 'groups_screen.dart';
 import 'notifications_screen.dart';
 import 'player_performance_screen.dart';
+import 'pro_screen.dart';
 import 'stats_screen.dart';
 import 'store_screen.dart';
 import 'teams_screen.dart';
@@ -169,7 +171,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Widget _identityCard(BuildContext context, AppState state) {
-    final email = state.session?.email ?? '';
+    final email = state.email;
+    final username = state.v1User?.username ?? '';
     final initial = state.userName.isEmpty
         ? 'D'
         : state.userName.substring(0, 1).toUpperCase();
@@ -212,6 +215,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     color: AppColors.textPrimary,
                   ),
                 ),
+                if (username.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    '@$username',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppText.bodySm.copyWith(color: AppColors.limeVolt),
+                  ),
+                ],
                 if (email.isNotEmpty) ...[
                   const SizedBox(height: 4),
                   Text(
@@ -375,12 +387,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
               Expanded(
                 child: _bentoCard(
                   icon: Icons.emoji_events_rounded,
-                  title: 'CricHeroes Awards',
+                  title: 'Awards',
                   subtitle: 'Trophies & badges',
                   onTap: () => _push(
                     context,
                     const _InfoScreen(
-                      title: 'CricHeroes Awards',
+                      title: 'Awards',
                       icon: Icons.emoji_events_rounded,
                       intro: 'Awards unlock as you score matches and build your cricket profile.',
                       sections: [
@@ -580,8 +592,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
           _tile(
             context,
             Icons.storefront_rounded,
-            'CricHeroes Store',
+            'ActiScore Store',
             () => _push(context, const StoreScreen()),
+            trailing: kStoreLive ? null : const SoonTag(),
           ),
           _tile(
             context,
@@ -701,7 +714,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       ),
                       _InfoSection(
                         title: 'Running a live stream with OBS',
-                        body: 'Open the overlay URL as a browser source at 1920Ã—1080 and keep the ticker fed from the admin panel.',
+                        body: 'Open the overlay URL as a browser source at 1920×1080 and keep the ticker fed from the admin panel.',
                       ),
                       _InfoSection(
                         title: 'Building a club page',
@@ -1040,84 +1053,17 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Future<void> _editProfile(BuildContext context, AppState state) async {
-    final name = TextEditingController(text: state.userName);
-    final phone = TextEditingController(text: state.phone);
+    final messenger = ScaffoldMessenger.of(context);
     final saved = await showModalBottomSheet<bool>(
       context: context,
       isScrollControlled: true,
+      useSafeArea: true,
       showDragHandle: true,
-      builder: (sheetContext) => Padding(
-        padding: EdgeInsets.only(
-          bottom: MediaQuery.viewInsetsOf(sheetContext).bottom,
-        ),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Your Cricket Profile',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: name,
-                textCapitalization: TextCapitalization.words,
-                decoration: const InputDecoration(labelText: 'Display name'),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: phone,
-                keyboardType: TextInputType.phone,
-                decoration: const InputDecoration(labelText: 'Phone number'),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                'Email: ${state.session?.email ?? 'Not set'}',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: Theme.of(sheetContext).colorScheme.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(height: 16),
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton(
-                      onPressed: () => Navigator.pop(sheetContext, false),
-                      child: const Text('Cancel'),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: FilledButton(
-                      onPressed: () => Navigator.pop(sheetContext, true),
-                      child: const Text('Save'),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
+      builder: (_) => EditProfileSheet(state: state),
     );
     if (saved == true) {
-      final trimmed = name.text.trim();
-      await state.setUserName(trimmed);
-      await state.setPhone(phone.text);
-      final token = state.session?.token;
-      if (token != null && trimmed.isNotEmpty) {
-        try {
-          await DiscoveryApi().updateCricketProfile(token, {'name': trimmed});
-        } catch (_) {
-          // The local name is still updated if the server is unavailable.
-        }
-      }
+      messenger.showSnackBar(const SnackBar(content: Text('Profile updated')));
     }
-    name.dispose();
-    phone.dispose();
   }
 
   String _appCode(AppState state) {
@@ -1134,45 +1080,49 @@ class _ProfileScreenState extends State<ProfileScreen> {
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
-      builder: (sheetContext) => Padding(
-        padding: const EdgeInsets.fromLTRB(24, 0, 24, 28),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text(
-              'Your ActiScore code',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'Share this code so players can find your profile.',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                fontSize: 12,
-                color: Theme.of(sheetContext).colorScheme.onSurfaceVariant,
+      isScrollControlled: true,
+      builder: (sheetContext) => SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(24, 0, 24, 28),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'Your ActiScore code',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
               ),
-            ),
-            const SizedBox(height: 16),
-            const Icon(Icons.qr_code_2_rounded, size: 120),
-            const SizedBox(height: 8),
-            SelectableText(
-              code,
-              style: const TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w800,
-                letterSpacing: 1.2,
+              const SizedBox(height: 6),
+              Text(
+                'Share this code so players can find your profile.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Theme.of(sheetContext).colorScheme.onSurfaceVariant,
+                ),
               ),
-            ),
-            const SizedBox(height: 14),
-            FilledButton.icon(
-              onPressed: () async {
-                await Clipboard.setData(ClipboardData(text: code));
-                if (sheetContext.mounted) Navigator.pop(sheetContext);
-              },
-              icon: const Icon(Icons.copy_rounded, size: 18),
-              label: const Text('Copy code'),
-            ),
-          ],
+              const SizedBox(height: 16),
+              const Icon(Icons.qr_code_2_rounded, size: 120),
+              const SizedBox(height: 8),
+              SelectableText(
+                code,
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 1.2,
+                ),
+              ),
+              const SizedBox(height: 14),
+              FilledButton.icon(
+                onPressed: () async {
+                  await Clipboard.setData(ClipboardData(text: code));
+                  if (sheetContext.mounted) Navigator.pop(sheetContext);
+                },
+                icon: const Icon(Icons.copy_rounded, size: 18),
+                label: const Text('Copy code'),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -1219,7 +1169,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
             ),
             SizedBox(height: 12),
             Text(
-              'We usually reply within 1â€“2 business days.',
+              'We usually reply within 1–2 business days.',
               style: TextStyle(fontSize: 12),
             ),
           ],
@@ -1250,7 +1200,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
       isScrollControlled: true,
       builder: (sheetContext) => SafeArea(
         top: false,
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(20, 0, 20, 26),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1290,55 +1240,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Future<void> _showPrivileges(BuildContext context) async {
-    await showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (sheetContext) => Padding(
-        padding: const EdgeInsets.fromLTRB(20, 0, 20, 28),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'PRO privileges',
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
-            ),
-            const SizedBox(height: 12),
-            const _InfoSection(
-              title: 'Live streaming',
-              body: 'Go live from the camera with WHIP and share the stream.',
-            ),
-            const _InfoSection(
-              title: 'Broadcast overlays',
-              body: 'Run the scoreboard, ticker and imported graphics in OBS.',
-            ),
-            const _InfoSection(
-              title: 'Highlights',
-              body: 'Keep your best moments and match history together.',
-            ),
-          ],
-        ),
-      ),
+    await Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const ProScreen()),
     );
   }
 
   Future<void> _activatePro(BuildContext context, AppState state) async {
-    await state.setPro(true);
-    if (!context.mounted) return;
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('PRO activated'),
-        content: const Text(
-          'Streaming, highlights and broadcast overlays are now unlocked for one year.',
-        ),
-        actions: [
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Great'),
-          ),
-        ],
-      ),
+    await Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const ProScreen()),
     );
   }
 
@@ -1346,32 +1255,36 @@ class _ProfileScreenState extends State<ProfileScreen> {
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
-      builder: (sheetContext) => Padding(
-        padding: const EdgeInsets.fromLTRB(20, 0, 20, 28),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'Appearance',
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
-            ),
-            const SizedBox(height: 6),
-            const Text(
-              'ActiScore uses a dark broadcast theme for scoring and overlays.',
-            ),
-            const SizedBox(height: 12),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.dark_mode_rounded),
-              title: const Text('Dark theme'),
-              subtitle: const Text('Active'),
-              trailing: Icon(
-                Icons.check_circle_rounded,
-                color: Theme.of(sheetContext).colorScheme.primary,
+      isScrollControlled: true,
+      builder: (sheetContext) => SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 0, 20, 28),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Appearance',
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
               ),
-            ),
-          ],
+              const SizedBox(height: 6),
+              const Text(
+                'ActiScore uses a dark broadcast theme for scoring and overlays.',
+              ),
+              const SizedBox(height: 12),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.dark_mode_rounded),
+                title: const Text('Dark theme'),
+                subtitle: const Text('Active'),
+                trailing: Icon(
+                  Icons.check_circle_rounded,
+                  color: Theme.of(sheetContext).colorScheme.primary,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -1543,6 +1456,29 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Future<void> _logout(BuildContext context, AppState state) async {
+    if (state.repository.unsavedMatches.isNotEmpty) {
+      final sure = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Some balls are not saved yet'),
+          content: const Text(
+            'They stay on this phone while the app is open. Sign in with the '
+            'same number again and they are saved automatically.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Stay'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Log out'),
+            ),
+          ],
+        ),
+      );
+      if (sure != true || !context.mounted) return;
+    }
     Navigator.of(context).pop();
     await state.signOut();
   }

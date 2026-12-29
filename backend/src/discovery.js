@@ -1492,7 +1492,7 @@ discoveryApi.get(
   h(async (req, res) => {
     const limit = Math.max(1, Math.min(50, Number(req.query.limit) || 30));
     const rows = await many(
-      `SELECT n.id, n.type, n.entity_id, n.is_read, n.created_at,
+      `SELECT n.id, n.type, n.entity_id, n.is_read, n.created_at, n.title, n.message,
               u.id AS actor_id, u.username AS actor_username, u.name AS actor_name,
               u.avatar_url AS actor_avatar_url
        FROM notifications n
@@ -1507,6 +1507,8 @@ discoveryApi.get(
         id: row.id,
         type: row.type,
         entityId: row.entity_id,
+        title: row.title || '',
+        message: row.message || '',
         isRead: asBool(row.is_read),
         createdAt: Number(row.created_at),
         actor: row.actor_id

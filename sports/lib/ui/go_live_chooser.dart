@@ -3,11 +3,28 @@ import 'package:flutter/material.dart';
 import 'obs_dashboard_screen.dart';
 import 'phone_go_live_screen.dart';
 import 'theme.dart';
+import 'video_link_screen.dart';
 
-/// Every "Go live" button opens the chooser: phone camera or OBS.
+/// Every "Go live" button opens the chooser: phone camera, OBS or YouTube.
 Future<void> showGoLive(BuildContext context) {
   return Navigator.of(context)
       .push(MaterialPageRoute(builder: (_) => const GoLiveChooserScreen()));
+}
+
+/// Pick a match, then add its YouTube link.
+void openVideoLinkPicker(BuildContext context) {
+  Navigator.of(context).push(
+    MaterialPageRoute(
+      builder: (_) => PhoneMatchPickerScreen(
+        title: 'Link YouTube live',
+        hint: 'Select the match that is on YouTube',
+        pageFor: (match) => VideoLinkScreen(
+          matchId: match.matchId,
+          title: '${match.teamAName} vs ${match.teamBName}',
+        ),
+      ),
+    ),
+  );
 }
 
 class GoLiveChooserScreen extends StatelessWidget {
@@ -22,15 +39,25 @@ class GoLiveChooserScreen extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
         children: [
           Text(
-            'How do you want to broadcast?',
+            'Go live, or record a video?',
             style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
           ),
           const SizedBox(height: 14),
           _Option(
-            title: 'Go live with phone',
+            title: 'Link YouTube live',
             subtitle:
-                'Pick a match, open the camera in landscape and record with '
-                'the live overlay.',
+                'Already streaming on YouTube? Paste the link and everyone '
+                'can watch it on the match page.',
+            icon: Icons.smart_display_rounded,
+            color: AppColors.amber,
+            onTap: () => openVideoLinkPicker(context),
+          ),
+          const SizedBox(height: 12),
+          _Option(
+            title: 'Record with overlay',
+            subtitle:
+                'Pick a match, open the camera in landscape and record a '
+                'video with the live score overlay. Saved on your phone.',
             icon: Icons.smartphone_rounded,
             color: AppColors.red,
             onTap: () {

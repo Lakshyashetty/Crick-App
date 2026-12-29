@@ -2,15 +2,16 @@ import 'package:flutter/material.dart';
 
 import '../data/api_client.dart';
 import '../data/discovery_api.dart';
+import '../data/match_video.dart';
 import '../data/models.dart';
 import '../domain/highlights.dart';
 import '../domain/scoring_engine.dart';
 import '../state/app_state.dart';
 import 'go_live_chooser.dart';
 import 'match_center_screen.dart';
+import 'match_video_screen.dart';
 import 'skeletons.dart';
 import 'staggered.dart';
-import 'stream_player_screen.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
@@ -33,6 +34,7 @@ class _WatchScreenState extends State<WatchScreen> {
   List<Match> _liveMatches = [];
   List<Match> _followedLive = [];
   List<RemoteLive> _remote = [];
+  List<MatchVideo> _videos = [];
   List<_Moment> _moments = [];
   List<Team> _teams = [];
   bool _loading = true;
@@ -59,6 +61,8 @@ class _WatchScreenState extends State<WatchScreen> {
     final app = AppScope.of(context);
     final repo = app.repository;
     final token = app.session?.token;
+    // What is live comes first and does not wait for the rest of the page.
+    final remoteFuture = _loadRemote();
     final matches = await repo.getMatches();
     final teams = await repo.getTeams();
     final players = await repo.getPlayers();
@@ -74,7 +78,6 @@ class _WatchScreenState extends State<WatchScreen> {
         // The live stream list still works without discovery.
       }
     }
-    final remoteFuture = _api.live();
 
     final live = matches.where((m) => m.status == MatchStatus.live).toList();
     final followedLive = matches
@@ -130,9 +133,32 @@ class _WatchScreenState extends State<WatchScreen> {
       _loading = false;
     });
 
-    final remote = await remoteFuture;
+    await remoteFuture;
+  }
+
+  Future<void> _loadRemote() async {
+    final videosFuture = const MatchVideoApi().live().then<List<MatchVideo>?>(
+      (videos) => videos,
+      onError: (_) => null,
+    );
+    final remote = await _api.live();
+    final videos = await videosFuture;
     if (!mounted) return;
-    setState(() => _remote = remote);
+    setState(() {
+      _remote = remote;
+      if (videos != null) _videos = videos;
+      if (_remote.isNotEmpty || _videos.isNotEmpty) _loading = false;
+    });
+  }
+
+  MatchVideo? _videoOf(String matchId) =>
+      _videos.where((video) => video.matchId == matchId).firstOrNull;
+
+  /// The video of exactly this match; without one its live score.
+  void _openMatch(String matchId, String title) {
+    final video = _videoOf(matchId);
+    if (video != null) return openMatchVideo(context, video);
+    _open(MatchVideoScreen(matchId: matchId, title: title));
   }
 
   Team? _team(String id) {
@@ -144,10 +170,6 @@ class _WatchScreenState extends State<WatchScreen> {
 
   void _open(Widget page) {
     Navigator.of(context).push(MaterialPageRoute(builder: (_) => page));
-  }
-
-  void _watch(String title, {bool live = true}) {
-    _open(StreamPlayerScreen(title: title, live: live));
   }
 
   @override
@@ -176,7 +198,18 @@ class _WatchScreenState extends State<WatchScreen> {
 
   Widget _feed(BuildContext context) {
     final width = MediaQuery.sizeOf(context).width;
-    final liveCount = _liveMatches.length + _remote.length;
+    final localIds = {for (final match in _liveMatches) match.id};
+    final remote = [
+      for (final match in _remote)
+        if (!localIds.contains(match.matchId)) match,
+    ];
+    final shownIds = {...localIds, for (final match in remote) match.matchId};
+    // Videos of matches that have no score yet, and channels without a match.
+    final videos = [
+      for (final video in _videos)
+        if (!shownIds.contains(video.matchId)) video,
+    ];
+    final liveCount = _liveMatches.length + remote.length + videos.length;
     final hasLive = liveCount > 0;
     final followedIds = _followedLive.map((match) => match.id).toSet();
 
@@ -187,7 +220,7 @@ class _WatchScreenState extends State<WatchScreen> {
           StaggeredEntrance(
             index: 0,
             child: SectionHeader(
-              title: 'Live streams',
+              title: 'Live now',
               action: Pill(
                 text: '$liveCount LIVE',
                 color: AppColors.red,
@@ -216,28 +249,48 @@ class _WatchScreenState extends State<WatchScreen> {
                         width: width - 76,
                         child: _LiveStreamCard(
                           title: title,
+                          hasVideo: _videoOf(m.id) != null,
                           subtitle:
                               '${m.overs} overs · ${m.venue.isEmpty ? 'Local ground' : m.venue}',
                           onTap: () {
-                            if (followedIds.contains(m.id)) {
+                            if (_videoOf(m.id) == null &&
+                                followedIds.contains(m.id)) {
                               _open(MatchCenterScreen(matchId: m.id));
                             } else {
-                              _watch('Live · $title');
+                              _openMatch(m.id, title);
                             }
                           },
                         ),
                       ),
                     );
                   }
-                  final r = _remote[i - _liveMatches.length];
+                  final index = i - _liveMatches.length;
+                  if (index >= remote.length) {
+                    final video = videos[index - remote.length];
+                    return StaggeredEntrance(
+                      index: i,
+                      child: SizedBox(
+                        width: width - 76,
+                        child: _LiveStreamCard(
+                          title: video.title,
+                          hasVideo: true,
+                          subtitle: 'Live video',
+                          onTap: () => openMatchVideo(context, video),
+                        ),
+                      ),
+                    );
+                  }
+                  final r = remote[index];
+                  final title = '${r.teamA} vs ${r.teamB}';
                   return StaggeredEntrance(
                     index: i,
                     child: SizedBox(
                       width: width - 76,
                       child: _LiveStreamCard(
-                        title: '${r.teamA} vs ${r.teamB}',
+                        title: title,
+                        hasVideo: _videoOf(r.matchId) != null,
                         subtitle: '${r.overs} overs · ${r.score}',
-                        onTap: () => _watch('Live · ${r.teamA} vs ${r.teamB}'),
+                        onTap: () => _openMatch(r.matchId, title),
                       ),
                     ),
                   );
@@ -267,7 +320,7 @@ class _WatchScreenState extends State<WatchScreen> {
                   moment: m,
                   teamA: _team(m.match.teamAId),
                   teamB: _team(m.match.teamBId),
-                  onTap: () => _watch(m.highlight.title, live: false),
+                  onTap: () => _open(MatchCenterScreen(matchId: m.match.id)),
                 ),
               ),
             ),
@@ -302,11 +355,13 @@ class _LiveStreamCard extends StatelessWidget {
   const _LiveStreamCard({
     required this.title,
     required this.subtitle,
+    required this.hasVideo,
     required this.onTap,
   });
 
   final String title;
   final String subtitle;
+  final bool hasVideo;
   final VoidCallback onTap;
 
   @override
@@ -341,7 +396,7 @@ class _LiveStreamCard extends StatelessWidget {
                         borderRadius: BorderRadius.circular(6),
                       ),
                       child: Text(
-                        'STREAM',
+                        hasVideo ? 'VIDEO' : 'SCORE',
                         style: TextStyle(
                           color: scheme.onSurfaceVariant,
                           fontSize: 8.5,
@@ -362,7 +417,9 @@ class _LiveStreamCard extends StatelessWidget {
                       shape: BoxShape.circle,
                     ),
                     child: Icon(
-                      Icons.play_arrow_rounded,
+                      hasVideo
+                          ? Icons.play_arrow_rounded
+                          : Icons.scoreboard_outlined,
                       color: scheme.onPrimary,
                       size: 30,
                     ),

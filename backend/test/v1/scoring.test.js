@@ -19,7 +19,10 @@ async function setup(tctx) {
   }
   store.seedTeam({ id: 'ta', name: 'Alpha XI', short_name: 'ALP', owner_user_id: 'u_alice' });
   store.seedTeam({ id: 'tb', name: 'Bravo XI', short_name: 'BRV', owner_user_id: 'u_bob' });
-  store.seedMatch({ id: '4821937', team_a_id: 'ta', team_b_id: 'tb', overs: 2, status: 'live', created_by: 'u_alice', venue: 'Oval', tournament: 'Test Cup' });
+  // Alice organises the cup and Bob is her scorer.
+  store.seedTournament({ id: 'cup', name: 'Test Cup', owner_user_id: 'u_alice', created_by: 'u_alice' });
+  store.__state.tournamentMembers.push({ id: 'mem_bob', tournament_id: 'cup', user_id: 'u_bob', role: 'scorer', status: 'active' });
+  store.seedMatch({ id: '4821937', team_a_id: 'ta', team_b_id: 'tb', overs: 2, status: 'live', created_by: 'u_alice', venue: 'Oval', tournament: 'Test Cup', tournament_id: 'cup' });
   store.seedInnings({ id: '4821937_i1', match_id: '4821937', number: 1, batting_team_id: 'ta', bowling_team_id: 'tb', target: null });
   let clock = 1_800_000_000_000;
   const app = await startTestApp({ store, now: () => clock });

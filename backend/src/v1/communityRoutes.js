@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { ApiError, asyncRoute, validateInt, validateString } from './http.js';
 import { isAdmin } from './policy.js';
+import { isShownLive, publicStream } from './matchStreamRoutes.js';
 
 const rid = (prefix) => `${prefix}_${randomBytes(10).toString('hex')}`;
 const POST_KINDS = new Set(['community', 'looking']);
@@ -23,16 +24,6 @@ const mapComment = (row) => ({
   authorName: row.author_name || '',
   body: row.body,
   createdAt: Number(row.created_at || 0),
-});
-const mapStreamPublic = (row) => ({
-  id: row.id,
-  matchId: row.match_id || null,
-  title: row.title || '',
-  provider: row.provider || 'external',
-  playbackUrl: row.playback_url,
-  posterUrl: row.poster_url || '',
-  status: row.status,
-  updatedAt: Number(row.updated_at || 0),
 });
 
 export function registerCommunityRoutes(router, { store, requireAuth, audit, now }) {
@@ -346,7 +337,7 @@ export function registerCommunityRoutes(router, { store, requireAuth, audit, now
     '/streams',
     asyncRoute(async (_req, res) => {
       const rows = await store.listStreams({ liveOnly: true });
-      res.json({ items: rows.map(mapStreamPublic) });
+      res.json({ items: rows.filter((row) => isShownLive(row, now())).map((row) => publicStream(row, now())) });
     }),
   );
 
@@ -355,7 +346,7 @@ export function registerCommunityRoutes(router, { store, requireAuth, audit, now
     asyncRoute(async (req, res) => {
       const row = await store.getStream(String(req.params.id));
       if (!row) throw ApiError.notFound('Stream not found');
-      res.json({ stream: mapStreamPublic(row) });
+      res.json({ stream: publicStream(row, now()) });
     }),
   );
 }

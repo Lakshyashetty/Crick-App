@@ -6,6 +6,7 @@ import 'package:actiscore/state/app_state.dart';
 import 'package:actiscore/ui/auth_gate.dart';
 import 'package:actiscore/ui/onboarding_screens.dart';
 import 'package:actiscore/ui/theme.dart';
+import 'package:actiscore/ui/username_field.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -21,6 +22,20 @@ class FakeV1Api extends V1Api {
   V1ApiException? sendError;
   V1ApiException? verifyError;
   V1ApiException? onboardError;
+  String? completedEmail;
+
+  /// Usernames the fake server reports as taken.
+  final Set<String> taken = {};
+  String suggestion = 'asha_rao_7777';
+
+  @override
+  Future<UsernameCheck> checkUsername(
+    String username, {
+    String name = '',
+    String? accessToken,
+  }) async => taken.contains(username)
+      ? UsernameCheck(available: false, suggestion: suggestion)
+      : const UsernameCheck(available: true);
 
   @override
   Future<OtpChallenge> sendOtp({required String phone}) async {
@@ -73,20 +88,44 @@ class FakeV1Api extends V1Api {
     required String accessToken,
     required String name,
     String? username,
+    String? email,
     String termsVersion = 'v1',
   }) async {
     if (onboardError != null) throw onboardError!;
     completedNames.add(name);
+    completedEmail = email;
     return V1User(
       id: 'u_fake',
       name: name,
       username: username ?? '',
+      email: email ?? '',
       phoneE164: '+919876543210',
       onboardingCompleted: true,
       termsVersion: termsVersion,
     );
   }
 }
+
+Future<void> _tapVisible(WidgetTester tester, Finder finder) async {
+  await tester.ensureVisible(finder);
+  await tester.pump();
+  await tester.tap(finder);
+  await tester.pump();
+}
+
+const _newPlayer = V1Session(
+  accessToken: 'access_fake',
+  refreshToken: 'refresh_fake',
+  expiresIn: 900,
+  user: V1User(
+    id: 'u_fake',
+    name: 'Player',
+    username: 'user_4f9a1c',
+    email: 'phone_919876543210@phone.actiscore.local',
+    phoneE164: '+919876543210',
+  ),
+  onboardingRequired: true,
+);
 
 Widget wrap(AppState state, Widget child) => AppScope(
   state: state,
@@ -113,6 +152,9 @@ void main() {
     await state.setPendingRoute('/p/player_1');
     expect(state.pendingRoute, '/p/player_1');
     expect(isAllowedPendingRoute('/invite/tok_abc'), isTrue);
+    expect(isAllowedPendingRoute('/invite/team/tok_abc1234567890'), isTrue);
+    expect(isAllowedPendingRoute('/invite/tournament/tok_abc1234567890'), isTrue);
+    expect(isAllowedPendingRoute('/invite/other/tok_abc1234567890'), isFalse);
     expect(isAllowedPendingRoute('/m/4821937'), isTrue);
     expect(isAllowedPendingRoute('/admin'), isFalse);
   });
@@ -249,25 +291,38 @@ void main() {
         onboardingRequired: true,
       ),
     );
-    await tester.pumpWidget(wrap(state, ProfileSetupScreen(v1Api: api)));
+    await tester.pumpWidget(
+      wrap(state, ProfileSetupScreen(v1Api: api, usernameNumber: '3210')),
+    );
 
     expect(ProfileSetupScreen.suggestUsername('Asha Rao!', '+919876543210'), 'asha_rao_3210');
     await tester.enterText(find.byType(TextField).first, 'Asha Rao');
     await tester.pump();
     expect(find.text('asha_rao_3210'), findsOneWidget);
 
-    await tester.tap(find.text('Save and continue'));
-    await tester.pump();
+    // Email is mandatory.
+    expect(find.text('Email *'), findsOneWidget);
+    expect(
+      tester.widget<TextField>(find.byKey(const Key('email-field'))).autofillHints,
+      contains(AutofillHints.email),
+    );
+    await _tapVisible(tester, find.text('Save and continue'));
+    expect(find.text('Email is required.'), findsOneWidget);
+    await tester.enterText(find.byKey(const Key('email-field')), 'asha@example');
+    await _tapVisible(tester, find.text('Save and continue'));
+    expect(find.text('Enter a valid email address.'), findsOneWidget);
+    await tester.enterText(find.byKey(const Key('email-field')), 'asha@example.com');
+
+    await _tapVisible(tester, find.text('Save and continue'));
     expect(find.textContaining('Please accept the Terms'), findsOneWidget);
     expect(api.completedNames, isEmpty);
 
-    await tester.tap(find.byType(Checkbox));
-    await tester.pump();
-    await tester.tap(find.text('Save and continue'));
-    await tester.pump();
+    await _tapVisible(tester, find.byType(Checkbox));
+    await _tapVisible(tester, find.text('Save and continue'));
     await tester.pump(const Duration(milliseconds: 300));
 
     expect(api.completedNames, ['Asha Rao']);
+    expect(api.completedEmail, 'asha@example.com');
     expect(state.needsOnboarding, isFalse);
     expect(state.v1User?.username, 'asha_rao_3210');
     expect(find.text('Cricket profile'), findsOneWidget);
@@ -277,6 +332,81 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.text("You're all set"), findsOneWidget);
+  });
+
+  testWidgets('A clash with the generated username is solved without an error', (tester) async {
+    final state = AppState(CricketRepository());
+    await state.load();
+    await state.signInWithV1(_newPlayer);
+    final api = FakeV1Api()..taken.add('asha_rao_3210');
+    await tester.pumpWidget(
+      wrap(state, ProfileSetupScreen(v1Api: api, usernameNumber: '3210')),
+    );
+    // Neither the stand-in username nor the stand-in email is shown.
+    expect(find.text('user_4f9a1c'), findsNothing);
+    expect(find.textContaining('phone.actiscore.local'), findsNothing);
+
+    await tester.enterText(find.byType(TextField).first, 'Asha Rao');
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pump();
+    expect(find.text('asha_rao_7777'), findsOneWidget);
+    expect(find.text(UsernameField.takenMessage), findsNothing);
+    expect(find.text('This username is available.'), findsOneWidget);
+  });
+
+  testWidgets('A taken username typed by the player shows the red message', (tester) async {
+    final state = AppState(CricketRepository());
+    await state.load();
+    await state.signInWithV1(_newPlayer);
+    final api = FakeV1Api()
+      ..taken.add('laksh')
+      ..suggestion = 'laksh_5151';
+    await tester.pumpWidget(wrap(state, ProfileSetupScreen(v1Api: api)));
+
+    await tester.enterText(find.byKey(const Key('username-field')), 'Laksh');
+    // Draw a frame first, as a phone does, so the field knows the player typed.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pump();
+    expect(find.text(UsernameField.takenMessage), findsOneWidget);
+    expect(
+      tester.widget<Text>(find.text(UsernameField.takenMessage)).style?.color,
+      AppColors.red,
+    );
+
+    await _tapVisible(tester, find.text('Use @laksh_5151 instead'));
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pump();
+    expect(find.text('laksh_5151'), findsOneWidget);
+    expect(find.text(UsernameField.takenMessage), findsNothing);
+  });
+
+  testWidgets('Username follows the name again after an undone edit', (tester) async {
+    final state = AppState(CricketRepository());
+    await state.load();
+    await state.signInWithV1(_newPlayer);
+    await tester.pumpWidget(
+      wrap(state, ProfileSetupScreen(v1Api: FakeV1Api(), usernameNumber: '3926')),
+    );
+    final name = find.byType(TextField).first;
+    final username = find.byKey(const Key('username-field'));
+    await tester.enterText(name, 'Raj');
+    await tester.pump();
+    await tester.enterText(username, 'raj_3926t');
+    await tester.pump();
+    await tester.enterText(username, 'raj_3926');
+    await tester.pump();
+    await tester.enterText(name, 'Demo');
+    await tester.pump();
+    expect(find.text('demo_3926'), findsOneWidget);
+
+    await tester.enterText(username, 'my_own_name');
+    await tester.pump();
+    await tester.enterText(name, 'Laksh');
+    await tester.pump();
+    expect(find.text('my_own_name'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
   });
 
   testWidgets('Finish screen mentions the pending shared link', (tester) async {

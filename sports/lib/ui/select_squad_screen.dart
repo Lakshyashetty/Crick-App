@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../data/models.dart';
+import '../data/team_access.dart';
 import '../state/app_state.dart';
 import 'add_players_screen.dart';
 import 'captain_keeper_screen.dart';
@@ -98,9 +99,11 @@ class _SelectSquadScreenState extends State<SelectSquadScreen> {
     final repo = AppScope.of(context).repository;
     final previous = _players.map((player) => player.id).toSet();
     final players = await repo.getPlayers(teamId: widget.team.id);
+    // The captain screen reads the squad from here.
+    widget.draft.squads[widget.team.id] = players;
     if (!mounted) return;
     setState(() {
-      _players = players;
+      _players = List.of(players);
       for (final player in players) {
         if (!previous.contains(player.id)) _selected.add(player.id);
       }
@@ -118,7 +121,9 @@ class _SelectSquadScreenState extends State<SelectSquadScreen> {
       ),
     );
     if (!mounted) return;
-    if (done == true) Navigator.of(context).pop();
+    // true tells the match screen this team is confirmed; leaving with the
+    // back button or a swipe returns nothing, so the team is not taken.
+    if (done == true) Navigator.of(context).pop(true);
   }
 
   bool _isVerified(Player player) {
@@ -191,7 +196,8 @@ class _SelectSquadScreenState extends State<SelectSquadScreen> {
                 tooltip: 'Sync squad',
                 onTap: _sync,
               ),
-              const SizedBox(width: 8),
+              if (TeamAccess.canEdit(widget.team.id)) const SizedBox(width: 8),
+              if (TeamAccess.canEdit(widget.team.id))
               Material(
                 color: AppColors.limeVolt,
                 shape: const CircleBorder(),
@@ -380,7 +386,7 @@ class _SelectSquadScreenState extends State<SelectSquadScreen> {
 
   Widget _empty() {
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -405,12 +411,15 @@ class _SelectSquadScreenState extends State<SelectSquadScreen> {
             ),
             const SizedBox(height: 4),
             Text(
-              'Add at least two players to include this squad.',
+              TeamAccess.canEdit(widget.team.id)
+                  ? 'Add at least two players to include this squad.'
+                  : 'Ask the captain of this team to add at least two players.',
               textAlign: TextAlign.center,
               style: AppText.bodySm.copyWith(color: AppColors.textMuted),
             ),
             const SizedBox(height: 16),
-            Material(
+            if (TeamAccess.canEdit(widget.team.id))
+              Material(
               color: AppColors.limeVolt,
               borderRadius: BorderRadius.circular(AppRadii.full),
               child: InkWell(

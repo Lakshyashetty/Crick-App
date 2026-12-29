@@ -59,3 +59,35 @@ test('no batting order keeps the surviving batter instead of the out one', () =>
     ['b'],
   );
 });
+
+test('the last ball tells the overlay to show FOUR, SIX or OUT', () => {
+  const kinds = (events) => buildOverlayStats(events, name, ['a', 'b', 'c']).lastBall;
+  assert.equal(buildOverlayStats([], name).lastBall, null);
+  const four = kinds([ball({ id: 'e1', runs_bat: 1 }), ball({ id: 'e2', runs_bat: 4 })]);
+  assert.deepEqual(
+    [four.id, four.number, four.kind, four.runs, four.batter, four.bowler, four.dismissed, four.how],
+    ['e2', 2, 'four', 4, 'a', 'x', '', ''],
+  );
+  assert.deepEqual(four.player, { name: 'a', runs: 5, balls: 2, fours: 1, sixes: 0 }, 'the batter card');
+  assert.deepEqual([four.inningsFours, four.inningsSixes], [1, 0]);
+  assert.equal(kinds([ball({ runs_bat: 6 })]).kind, 'six');
+  assert.equal(kinds([ball({ extra_type: 'noBall', runs_bat: 6, extra_runs: 1 })]).kind, 'six', 'a six off a no-ball');
+  assert.equal(kinds([ball({ extra_type: 'bye', extra_runs: 4 })]).kind, 'ball', 'four byes are not a FOUR');
+  assert.equal(kinds([ball({ extra_type: 'wide', extra_runs: 4 })]).kind, 'ball', 'five wides are not a FOUR');
+  const out = kinds([ball({ is_wicket: 1, dismissed_player_id: 'b', runs_bat: 4 })]);
+  assert.deepEqual([out.kind, out.dismissed], ['wicket', 'b'], 'a run-out beats the runs, and names who is out');
+  assert.equal(kinds([ball({ is_wicket: 1, dismissedPlayerId: 'b' })]).dismissed, 'b', 'the app snapshot spelling');
+});
+
+test('the OUT card says how the batter got out', () => {
+  const how = (o) => buildOverlayStats([ball({ runs_bat: 2 }), ball({ is_wicket: 1, ...o })], name).lastBall;
+  assert.equal(how({ wicket_type: 'bowled' }).how, 'b x');
+  assert.equal(how({ wicket_type: 'caught', fielder_id: 'f' }).how, 'c f b x');
+  assert.equal(how({ wicket_type: 'caught', fielder_id: 'x' }).how, 'c & b x');
+  assert.equal(how({ wicket_type: 'lbw' }).how, 'lbw b x');
+  assert.equal(how({ wicket_type: 'stumped', fielder_id: 'k' }).how, 'st k b x');
+  assert.equal(how({ wicketType: 'runOut', fielderId: 'f', dismissedPlayerId: 'b' }).how, 'run out (f)', 'the app snapshot spelling');
+  const out = how({ wicket_type: 'bowled', dismissed_player_id: 'a' });
+  assert.deepEqual(out.player, { name: 'a', runs: 2, balls: 2, fours: 0, sixes: 0 });
+  assert.equal(how({ wicket_type: 'retiredHurt' }).kind, 'ball', 'retiring hurt is not celebrated');
+});

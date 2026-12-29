@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../data/social_store.dart';
 import '../data/v1_api.dart';
 import '../state/app_state.dart';
+import 'coming_soon.dart';
 import 'skeletons.dart';
 import 'staggered.dart';
 import 'theme.dart';
@@ -95,6 +96,14 @@ class _StoreScreenState extends State<StoreScreen> {
     (sum, e) => sum + (_productById(e.key).price * e.value),
   );
 
+  Future<void> _soon() => showComingSoon(
+    context,
+    feature: 'ActiScore Store',
+    body:
+        'Kits, balls and gear will be on sale here soon. Browse what is '
+        'coming, and we will let you know in the app when the Store opens.',
+  );
+
   Future<void> _add(Product p) async {
     setState(() => _cart[p.id] = (_cart[p.id] ?? 0) + 1);
     await _store.saveCart(_cart);
@@ -114,167 +123,171 @@ class _StoreScreenState extends State<StoreScreen> {
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
+      useSafeArea: true,
       showDragHandle: true,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setSheet) => Padding(
-          padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  const Expanded(
-                    child: Text(
-                      'Your cart',
-                      style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                  ),
-                  Text(
-                    '${_cart.values.fold(0, (a, b) => a + b)} items',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              if (_cart.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 28),
-                  child: Text(
-                    'Cart is empty.',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                )
-              else ...[
-                ..._cart.entries.map((e) {
-                  final p = _productById(e.key);
-                  return Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 6),
-                    child: Row(
-                      children: [
-                        Text(p.icon, style: const TextStyle(fontSize: 22)),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                p.name,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                  fontSize: 13,
-                                ),
-                              ),
-                              Text(
-                                '₹${p.price}',
-                                style: const TextStyle(fontSize: 12),
-                              ),
-                            ],
-                          ),
-                        ),
-                        IconButton(
-                          visualDensity: VisualDensity.compact,
-                          onPressed: () async {
-                            setState(() {
-                              final q = (_cart[e.key] ?? 1) - 1;
-                              if (q <= 0) {
-                                _cart.remove(e.key);
-                              } else {
-                                _cart[e.key] = q;
-                              }
-                            });
-                            await _store.saveCart(_cart);
-                            setSheet(() {});
-                          },
-                          icon: const Icon(
-                            Icons.remove_circle_outline,
-                            size: 18,
-                          ),
-                        ),
-                        Text(
-                          '${e.value}',
-                          style: const TextStyle(fontWeight: FontWeight.w700),
-                        ),
-                      ],
-                    ),
-                  );
-                }),
-                const Divider(height: 24),
+      builder: (context) => SafeArea(
+        top: false,
+        child: StatefulBuilder(
+          builder: (context, setSheet) => SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
                 Row(
                   children: [
+                    const Expanded(
+                      child: Text(
+                        'Your cart',
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
                     Text(
-                      'Delivery',
+                      '${_cart.values.fold(0, (a, b) => a + b)} items',
                       style: TextStyle(
                         fontSize: 12,
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
                       ),
                     ),
-                    const Spacer(),
-                    Text(
-                      isPro ? 'Free (Pro)' : '₹49',
+                  ],
+                ),
+                const SizedBox(height: 12),
+                if (_cart.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 28),
+                    child: Text(
+                      'Cart is empty.',
+                      textAlign: TextAlign.center,
                       style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        color: isPro ? AppColors.green : null,
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
                       ),
                     ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                Row(
-                  children: [
-                    const Text(
-                      'Total',
-                      style: TextStyle(fontWeight: FontWeight.w800),
-                    ),
-                    const Spacer(),
-                    Text(
-                      '₹${_total + (isPro ? 0 : 49)}',
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w900,
-                        fontSize: 18,
+                  )
+                else ...[
+                  ..._cart.entries.map((e) {
+                    final p = _productById(e.key);
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      child: Row(
+                        children: [
+                          Text(p.icon, style: const TextStyle(fontSize: 22)),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  p.name,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                                Text(
+                                  '₹${p.price}',
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () async {
+                              setState(() {
+                                final q = (_cart[e.key] ?? 1) - 1;
+                                if (q <= 0) {
+                                  _cart.remove(e.key);
+                                } else {
+                                  _cart[e.key] = q;
+                                }
+                              });
+                              await _store.saveCart(_cart);
+                              setSheet(() {});
+                            },
+                            icon: const Icon(
+                              Icons.remove_circle_outline,
+                              size: 18,
+                            ),
+                          ),
+                          Text(
+                            '${e.value}',
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ],
                       ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                FilledButton(
-                  onPressed: () async {
-                    final navigator = Navigator.of(context);
-                    final messenger = ScaffoldMessenger.of(context);
-                    Map<String, dynamic>? order;
-                    try {
-                      order = await _store.checkoutDemo(
-                        Map<String, int>.from(_cart),
-                      );
-                    } catch (_) {
-                      // Offline / guest: fall through to the local demo message.
-                    }
-                    _cart.clear();
-                    await _store.saveCart(_cart);
-                    navigator.pop();
-                    if (mounted) {
-                      setState(() {});
-                      final total = order?['total'];
-                      final message = total != null
-                          ? 'Demo order placed · total ₹$total (no payment taken)'
-                          : 'Order placed (demo checkout — no payment wired)';
-                      messenger.showSnackBar(SnackBar(content: Text(message)));
-                    }
-                  },
-                  child: const Text('Place order'),
-                ),
+                    );
+                  }),
+                  const Divider(height: 24),
+                  Row(
+                    children: [
+                      Text(
+                        'Delivery',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                      const Spacer(),
+                      Text(
+                        isPro ? 'Free (Pro)' : '₹49',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: isPro ? AppColors.green : null,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      const Text(
+                        'Total',
+                        style: TextStyle(fontWeight: FontWeight.w800),
+                      ),
+                      const Spacer(),
+                      Text(
+                        '₹${_total + (isPro ? 0 : 49)}',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w900,
+                          fontSize: 18,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  FilledButton(
+                    onPressed: () async {
+                      final navigator = Navigator.of(context);
+                      final messenger = ScaffoldMessenger.of(context);
+                      Map<String, dynamic>? order;
+                      try {
+                        order = await _store.checkoutDemo(
+                          Map<String, int>.from(_cart),
+                        );
+                      } catch (_) {
+                        // Offline / guest: fall through to the local demo message.
+                      }
+                      _cart.clear();
+                      await _store.saveCart(_cart);
+                      navigator.pop();
+                      if (mounted) {
+                        setState(() {});
+                        final total = order?['total'];
+                        final message = total != null
+                            ? 'Demo order placed · total ₹$total (no payment taken)'
+                            : 'Order placed (demo checkout — no payment wired)';
+                        messenger.showSnackBar(SnackBar(content: Text(message)));
+                      }
+                    },
+                    child: const Text('Place order'),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),
@@ -294,10 +307,11 @@ class _StoreScreenState extends State<StoreScreen> {
             alignment: Alignment.center,
             children: [
               IconButton(
-                onPressed: _openCart,
+                tooltip: kStoreLive ? 'Cart' : 'Cart (coming soon)',
+                onPressed: kStoreLive ? _openCart : _soon,
                 icon: const Icon(Icons.shopping_bag_outlined),
               ),
-              if (_count > 0)
+              if (kStoreLive && _count > 0)
                 Positioned(
                   right: 8,
                   top: 8,
@@ -334,7 +348,47 @@ class _StoreScreenState extends State<StoreScreen> {
                 AppLayout.navClearance,
               ),
               children: staggeredChildren([
-                Container(
+                if (!kStoreLive) ...[
+                  Container(
+                    key: const Key('store-coming-soon'),
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: AppColors.amber.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: AppColors.amber.withValues(alpha: 0.35),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.lock_clock_rounded,
+                          color: AppColors.amber,
+                          size: 26,
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            'The Store opens soon. Have a look at what is coming; '
+                            'ordering will be live in an upcoming update.',
+                            style: TextStyle(
+                              color: scheme.onSurface,
+                              fontSize: 12.5,
+                              height: 1.35,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                InkWell(
+                  borderRadius: BorderRadius.circular(14),
+                  onTap: isPro
+                      ? null
+                      : () => showComingSoon(context, feature: 'ActiScore PRO'),
+                  child: Container(
                   padding: const EdgeInsets.all(16),
                   decoration: BoxDecoration(
                     color: scheme.surfaceContainer,
@@ -373,8 +427,10 @@ class _StoreScreenState extends State<StoreScreen> {
                           ],
                         ),
                       ),
+                      if (!isPro) const SoonTag(),
                     ],
                   ),
+                ),
                 ),
                 const SizedBox(height: 14),
                 SizedBox(
@@ -456,12 +512,26 @@ class _StoreScreenState extends State<StoreScreen> {
                                   height: 28,
                                   child: IconButton.filled(
                                     padding: EdgeInsets.zero,
+                                    tooltip: kStoreLive
+                                        ? 'Add ${p.name}'
+                                        : '${p.name} (coming soon)',
                                     style: IconButton.styleFrom(
-                                      backgroundColor: AppColors.red,
-                                      foregroundColor: Colors.white,
+                                      backgroundColor: kStoreLive
+                                          ? AppColors.red
+                                          : scheme.surfaceContainerHighest,
+                                      foregroundColor: kStoreLive
+                                          ? Colors.white
+                                          : scheme.onSurfaceVariant,
                                     ),
-                                    onPressed: () => _add(p),
-                                    icon: const Icon(Icons.add, size: 16),
+                                    onPressed: kStoreLive
+                                        ? () => _add(p)
+                                        : _soon,
+                                    icon: Icon(
+                                      kStoreLive
+                                          ? Icons.add
+                                          : Icons.lock_rounded,
+                                      size: 16,
+                                    ),
                                   ),
                                 ),
                               ],

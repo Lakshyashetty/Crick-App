@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import 'api_client.dart';
+import 'server_message.dart';
 
 class DiscoveryRef {
   const DiscoveryRef({required this.id, required this.name});
@@ -312,10 +313,16 @@ class SocialNotification {
     required this.actorName,
     required this.actorUsername,
     required this.actorAvatarUrl,
+    this.title = '',
+    this.message = '',
   });
 
   final String id;
   final String type;
+
+  /// Ready-made text from the server, empty for older notifications.
+  final String title;
+  final String message;
   final String? entityId;
   final bool isRead;
   final int createdAt;
@@ -338,6 +345,8 @@ class SocialNotification {
       actorName: actor['name'] as String? ?? 'Cricketer',
       actorUsername: actor['username'] as String? ?? '',
       actorAvatarUrl: actor['avatarUrl'] as String? ?? '',
+      title: json['title'] as String? ?? '',
+      message: json['message'] as String? ?? '',
     );
   }
 }
@@ -356,6 +365,10 @@ class DiscoveryApi {
 
   final ApiClient _client;
   String? _baseCache;
+
+  /// Set at start-up. Gets a working access token when the server says
+  /// [stale] has expired, or null when the user has to sign in again.
+  static Future<String?> Function(String stale)? renewToken;
 
   Future<String> _base() async {
     final cached = _baseCache;
@@ -378,6 +391,7 @@ class DiscoveryApi {
     String token, {
     String method = 'GET',
     Map<String, dynamic>? body,
+    bool canRenew = true,
   }) async {
     final base = await _base();
     final uri = Uri.parse('$base/api$path');
@@ -410,18 +424,33 @@ class DiscoveryApi {
               .get(uri, headers: headers)
               .timeout(const Duration(seconds: 25)),
       };
-    } catch (error) {
-      throw DiscoveryApiException('Network error: $error');
+    } catch (_) {
+      throw const DiscoveryApiException(
+        'Cannot reach ActiScore. Check your connection and try again.',
+      );
     }
-    final decoded = res.body.isEmpty
-        ? <String, dynamic>{}
-        : jsonDecode(res.body);
+    if (res.statusCode == 401) {
+      final fresh = canRenew ? await renewToken?.call(token) : null;
+      if (fresh == null) {
+        throw const DiscoveryApiException(
+          'Your session has expired. Please sign in again.',
+          401,
+        );
+      }
+      return _json(path, fresh, method: method, body: body, canRenew: false);
+    }
+    Object? decoded;
+    try {
+      decoded = res.body.isEmpty ? null : jsonDecode(res.body);
+    } on FormatException {
+      decoded = null; // A proxy or hosting error page, not our server.
+    }
     final data = decoded is Map<String, dynamic>
         ? decoded
         : <String, dynamic>{};
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw DiscoveryApiException(
-        data['error'] as String? ?? 'Request failed (${res.statusCode})',
+        serverMessage(res.statusCode, data['error']),
         res.statusCode,
       );
     }

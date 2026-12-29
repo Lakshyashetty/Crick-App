@@ -147,13 +147,17 @@ test('refresh rotation, reuse detection and session management', async () => {
   assert.equal(current.id, rotated.body.session.id);
   assert.ok(sessions.body.items.every((s) => !('refresh_hash' in s)));
 
-  // Reusing the old refresh token revokes the family.
+  // Once the new token has been used, reusing the old one revokes the family.
+  const next = await app.request('POST', '/auth/refresh', {
+    body: { refreshToken: rotated.body.refreshToken },
+  });
+  assert.equal(next.status, 200);
   const reuse = await app.request('POST', '/auth/refresh', {
     body: { refreshToken: first.refreshToken },
   });
   assert.equal(reuse.status, 401);
   const afterReuse = await app.request('POST', '/auth/refresh', {
-    body: { refreshToken: rotated.body.refreshToken },
+    body: { refreshToken: next.body.refreshToken },
   });
   assert.equal(afterReuse.status, 401);
 
@@ -219,7 +223,7 @@ test('me updates validate input and enforce username uniqueness', async () => {
 });
 
 test('teams: ownership policy blocks cross-account access, public view is safe', async () => {
-  const { app, login } = await bootstrap();
+  const { app, login, store } = await bootstrap();
   const alice = await login('alice@example.com');
   const bob = await login('bob@example.com');
   const admin = await login('admin@example.com');
@@ -282,6 +286,11 @@ test('teams: ownership policy blocks cross-account access, public view is safe',
   assert.ok(mine.body.items.some((t) => t.id === team.id));
   const bobMine = await app.request('GET', '/me/teams', { token: bob.accessToken });
   assert.ok(!bobMine.body.items.some((t) => t.id === team.id));
+
+  // A team with matches stays, so old scorecards keep its name.
+  const inUse = await app.request('DELETE', '/teams/t_legacy', { token: admin.accessToken });
+  assert.equal(inUse.body.error.code, 'TEAM_IN_USE');
+  store.__state.matches.length = 0;
 
   // Deleting a team detaches its players (no FK orphan).
   const del = await app.request('DELETE', '/teams/t_legacy', { token: admin.accessToken });

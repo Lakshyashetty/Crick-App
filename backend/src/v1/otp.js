@@ -12,6 +12,18 @@ export const OTP_POLICY_DEFAULTS = Object.freeze({
   perIpHour: 15,
 });
 
+/**
+ * Test logins for development: +91 10000 00001 to +91 10000 00999. Indian
+ * mobile numbers never start with 1, so these can never be a real person.
+ */
+export const isTestPhone = (phone) => /^\+911000000(?!000)\d{3}$/.test(String(phone || ''));
+
+/** The fixed code for test numbers, or '' when test logins are off. */
+export function testLoginCode(env = process.env) {
+  const code = String(env.TEST_LOGIN_CODE || '').trim();
+  return !isProduction(env) && /^\d{6}$/.test(code) ? code : '';
+}
+
 const clampInt = (value, fallback, min, max) => {
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
@@ -32,9 +44,13 @@ export function normalizePhoneE164(raw, defaultCountry = '91') {
   const source = String(raw ?? '').trim();
   if (!source) return null;
   let digits = source.replace(/\D/g, '');
+  // "+65 8123 4567" has ten digits too, but already names its country.
+  const international = source.startsWith('+') || source.startsWith('00');
   if (source.startsWith('00')) digits = digits.slice(2);
-  if (/^0\d{10}$/.test(digits)) digits = digits.slice(1);
-  if (digits.length === 10) digits = `${String(defaultCountry).replace(/\D/g, '')}${digits}`;
+  if (!international) {
+    if (/^0\d{10}$/.test(digits)) digits = digits.slice(1);
+    if (digits.length === 10) digits = `${String(defaultCountry).replace(/\D/g, '')}${digits}`;
+  }
   if (digits.length < 8 || digits.length > 15) return null;
   return `+${digits}`;
 }
@@ -75,6 +91,54 @@ export function createOtpService({
     return next;
   }
 
+  const waitFor = (seconds) =>
+    new ApiError(
+      429,
+      'OTP_RESEND_WAIT',
+      `Please wait ${seconds} second${seconds === 1 ? '' : 's'} before asking for a new code.`,
+      { retryAfterSeconds: seconds },
+    );
+
+  const tooManyCodes = (seconds, forThisNumber) => {
+    const minutes = Math.max(1, Math.ceil(seconds / 60));
+    return new ApiError(
+      429,
+      'OTP_LIMIT_REACHED',
+      `${forThisNumber ? 'Too many codes were asked for this number' : 'Too many codes were asked from this network'}. ` +
+        `Please try again in ${minutes} minute${minutes === 1 ? '' : 's'}.`,
+      { retryAfterSeconds: Math.max(1, Math.ceil(seconds)) },
+    );
+  };
+
+  /**
+   * A new code for a number waits until the last one may be resent (unless
+   * that one was used or never delivered), and each number and each network
+   * gets a limited number of codes per hour.
+   */
+  async function checkLimits(phone, ipHash, policy, timestamp) {
+    const latest = await store.findLatestOtpChallengeByPhone(phone);
+    if (latest && !latest.consumed_at && latest.delivery_status !== 'failed') {
+      const wait = Math.ceil((Number(latest.resend_available_at || 0) - timestamp) / 1000);
+      if (wait > 0) throw waitFor(wait);
+    }
+    const hourAgo = timestamp - 3_600_000;
+    const byPhone = await store.countOtpChallengesByPhoneSince(phone, hourAgo);
+    if (byPhone >= policy.perPhonePerHour) {
+      throw tooManyCodes(await secondsUntilFree(phone, hourAgo, timestamp), true);
+    }
+    if (ipHash) {
+      const byIp = await store.countOtpChallengesByIpSince(ipHash, hourAgo);
+      if (byIp >= policy.perIpHour) throw tooManyCodes(3600, false);
+    }
+  }
+
+  /** Seconds until the oldest code of the last hour drops out of the count. */
+  async function secondsUntilFree(phone, hourAgo, timestamp) {
+    const oldest = await store.findOldestOtpChallengeByPhoneSince(phone, hourAgo);
+    if (!oldest) return 3600;
+    return Math.max(60, Math.ceil((Number(oldest.created_at) + 3_600_000 - timestamp) / 1000));
+  }
+
   const digestFor = (challengeId, code) =>
     createHmac('sha256', hmacKey).update(`${challengeId}:${code}`).digest('hex');
 
@@ -92,10 +156,10 @@ export function createOtpService({
       throw ApiError.validation('Enter a valid phone number', { field: 'phone' });
     }
     const timestamp = now();
-    // Owner request (2026-12-15): OTP resend cooldown + per-phone/per-IP hourly
-    // caps are temporarily disabled so the same number can request codes
-    // repeatedly while testing. Re-enable before public launch.
-    const code = String(randomInt(0, 10 ** 6)).padStart(6, '0');
+    const testCode = isTestPhone(normalized) ? testLoginCode(env) : '';
+    // Test numbers never get a message, so they are not limited.
+    if (!testCode) await checkLimits(normalized, ipHash, policy, timestamp);
+    const code = testCode || String(randomInt(0, 10 ** 6)).padStart(6, '0');
     const challengeId = `otp_${randomBytes(12).toString('hex')}`;
     const challenge = {
       id: challengeId,
@@ -103,7 +167,7 @@ export function createOtpService({
       purpose,
       digest: digestFor(challengeId, code),
       expires_at: timestamp + policy.ttlSeconds * 1000,
-      resend_available_at: timestamp,
+      resend_available_at: testCode ? timestamp : timestamp + policy.resendSeconds * 1000,
       attempts: 0,
       max_attempts: policy.maxAttempts,
       created_at: timestamp,
@@ -112,6 +176,17 @@ export function createOtpService({
     };
     await store.supersedeOtpChallenges(normalized, timestamp);
     await store.insertOtpChallenge(challenge);
+    if (testCode) {
+      // Nothing is sent: the tester already knows the code.
+      await store.setOtpDeliveryStatus(challengeId, 'accepted', null);
+      return {
+        ok: true,
+        challengeId,
+        phoneMasked: maskPhone(normalized),
+        expiresAt: challenge.expires_at,
+        resendAt: challenge.resend_available_at,
+      };
+    }
 
     const minutes = Math.max(1, Math.round(policy.ttlSeconds / 60));
     const payload = {
@@ -132,8 +207,11 @@ export function createOtpService({
       challengeId,
     });
 
+    // Only this request's own job: with several people asking at once, a
+    // shared drain could send this code to someone else's number.
     await queue.drain({
       categories: ['AUTH_OTP'],
+      jobIds: job?.id ? [job.id] : [],
       limit: 1,
       onBeforeSend: async (claimedJob) => {
         const current = await store.getOtpChallenge(claimedJob.challenge_id);
@@ -148,7 +226,8 @@ export function createOtpService({
             retryable: false,
           });
         }
-        return payload;
+        // The job's own payload (decrypted by the queue) is what is sent.
+        return undefined;
       },
     });
 
@@ -174,8 +253,10 @@ export function createOtpService({
     if (!existing || existing.consumed_at || existing.superseded_at) {
       throw new ApiError(400, 'OTP_INVALID', 'This code request is no longer valid. Request a new code.');
     }
-    // Resend cooldown temporarily disabled (owner request); supersedes the old
-    // challenge immediately.
+    const wait = Math.ceil((Number(existing.resend_available_at || 0) - now()) / 1000);
+    if (wait > 0 && !(isTestPhone(existing.phone_e164) && testLoginCode(env))) {
+      throw waitFor(wait);
+    }
     return request({ phone: existing.phone_e164, ipHash, purpose: existing.purpose });
   }
 

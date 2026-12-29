@@ -79,7 +79,7 @@ test('team invitations: staff-only, single-use tokens, membership roles and remo
   assert.equal(invite.status, 201, JSON.stringify(invite.body));
   const token = invite.body.invitation.token;
   assert.ok(token.length >= 30);
-  assert.ok(invite.body.invitation.inviteUrl.endsWith(`/invite/${token}`));
+  assert.ok(invite.body.invitation.inviteUrl.endsWith(`/invite/team/${token}`));
   assert.equal(invite.body.invitation.phoneMasked, '+********10');
 
   const listed = await app.request('GET', `/teams/${teamA.team.id}/invitations`, { token: alice.accessToken });
@@ -215,6 +215,7 @@ test('tournament lifecycle: draft hidden, publish, open registration, roster val
   const teamA = await createTeamWithPlayers(ctx, alice.accessToken, 'Alpha XI', 'ALP', 'pa');
   const teamB = await createTeamWithPlayers(ctx, bob.accessToken, 'Bravo XI', 'BRV', 'pb');
   const teamC = await createTeamWithPlayers(ctx, carol.accessToken, 'Charlie XI', 'CHR', 'pc');
+  for (const t of [teamA, teamB, teamC]) ctx.store.registerTeamPlayers(t.team.id);
 
   const created = await app.request('POST', '/tournaments', {
     token: alice.accessToken,
@@ -390,6 +391,7 @@ test('concurrent approvals never exceed capacity and rejects are audited', async
   const teamA = await createTeamWithPlayers(ctx, alice.accessToken, 'Alpha XI', 'ALP', 'pa');
   const teamB = await createTeamWithPlayers(ctx, bob.accessToken, 'Bravo XI', 'BRV', 'pb');
   const teamC = await createTeamWithPlayers(ctx, carol.accessToken, 'Charlie XI', 'CHR', 'pc');
+  for (const t of [teamA, teamB, teamC]) ctx.store.registerTeamPlayers(t.team.id);
 
   const t = (
     await app.request('POST', '/tournaments', {

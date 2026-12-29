@@ -13,6 +13,7 @@ export function buildOverlayStats(events, playerName, battingOrder = []) {
   let wickets = 0;
   let legal = 0;
   let sixes = 0;
+  let fours = 0;
   let partnershipRuns = 0;
   let partnershipBalls = 0;
   let strikerId = null;
@@ -22,6 +23,7 @@ export function buildOverlayStats(events, playerName, battingOrder = []) {
   let lastWasWicket = false;
   let prevOverCompleted = false;
   let rows = [];
+  let lastBall = null;
 
   for (const e of events) {
     const isWide = e.extra_type === 'wide';
@@ -58,6 +60,7 @@ export function buildOverlayStats(events, playerName, battingOrder = []) {
     }
     partnershipRuns += total;
     if (batRuns === 6) sixes += 1;
+    if (batRuns === 4) fours += 1;
 
     // Keep the two display rows stable. A new batter takes the row of the
     // batter who left, so only the striker arrow moves during an over.
@@ -83,6 +86,26 @@ export function buildOverlayStats(events, playerName, battingOrder = []) {
     if (e.is_wicket) display = 'W';
     thisOver.push(display);
 
+    // What the overlay celebrates: a wicket beats a boundary off the same ball.
+    // Retiring hurt is not a wicket to celebrate.
+    const wicketType = e.wicket_type ?? e.wicketType ?? null;
+    let kind = 'ball';
+    if (e.is_wicket) kind = wicketType === 'retiredHurt' ? 'ball' : 'wicket';
+    else if (batRuns === 6) kind = 'six';
+    else if (batRuns === 4) kind = 'four';
+    lastBall = {
+      id: e.id ?? null,
+      kind,
+      runs: batRuns,
+      batterId: e.batter_id ?? null,
+      bowlerId: e.bowler_id ?? null,
+      dismissedId: e.is_wicket ? e.dismissed_player_id || e.dismissedPlayerId || e.batter_id || null : null,
+      wicketType,
+      fielderId: e.fielder_id ?? e.fielderId ?? null,
+      inningsFours: fours,
+      inningsSixes: sixes,
+    };
+
     if (e.is_wicket) {
       wickets += 1;
       partnershipRuns = 0;
@@ -96,6 +119,12 @@ export function buildOverlayStats(events, playerName, battingOrder = []) {
     lastTotal = total;
     lastWasWicket = Boolean(e.is_wicket);
   }
+
+  const playerCard = (id) => {
+    if (!id) return null;
+    const s = batters.get(id) ?? { runs: 0, balls: 0, fours: 0, sixes: 0 };
+    return { name: playerName(id), runs: s.runs, balls: s.balls, fours: s.fours ?? 0, sixes: s.sixes ?? 0 };
+  };
 
   const batterRow = (id, onStrike) => {
     if (!id) return null;
@@ -187,5 +216,50 @@ export function buildOverlayStats(events, playerName, battingOrder = []) {
     thisOver,
     partnership: { runs: partnershipRuns, balls: partnershipBalls },
     sixes,
+    // The newest ball of this innings, so the overlay can show FOUR, SIX or OUT
+    // once. `number` counts the balls, so an undo is never celebrated again.
+    lastBall: lastBall
+      ? {
+          id: lastBall.id,
+          number: events.length,
+          kind: lastBall.kind,
+          runs: lastBall.runs,
+          batter: lastBall.batterId ? playerName(lastBall.batterId) : '',
+          bowler: lastBall.bowlerId ? playerName(lastBall.bowlerId) : '',
+          dismissed: lastBall.dismissedId ? playerName(lastBall.dismissedId) : '',
+          // For the big FOUR / SIX / OUT card: the player it is about.
+          player: playerCard(lastBall.kind === 'wicket' ? lastBall.dismissedId : lastBall.batterId),
+          how: lastBall.kind === 'wicket' ? howOut(lastBall, playerName) : '',
+          inningsFours: lastBall.inningsFours,
+          inningsSixes: lastBall.inningsSixes,
+        }
+      : null,
   };
+}
+
+/** How a batter got out, the way a scorecard writes it: "c Rahul b Chirag". */
+function howOut(ball, playerName) {
+  const bowler = ball.bowlerId ? playerName(ball.bowlerId) : '';
+  const fielder = ball.fielderId ? playerName(ball.fielderId) : '';
+  switch (ball.wicketType) {
+    case 'bowled':
+      return bowler ? `b ${bowler}` : 'bowled';
+    case 'caught':
+      if (fielder && fielder === bowler) return `c & b ${bowler}`;
+      return [fielder && `c ${fielder}`, bowler && `b ${bowler}`].filter(Boolean).join(' ') || 'caught';
+    case 'lbw':
+      return bowler ? `lbw b ${bowler}` : 'lbw';
+    case 'stumped':
+      return [fielder && `st ${fielder}`, bowler && `b ${bowler}`].filter(Boolean).join(' ') || 'stumped';
+    case 'runOut':
+      return fielder ? `run out (${fielder})` : 'run out';
+    case 'hitWicket':
+      return bowler ? `hit wicket b ${bowler}` : 'hit wicket';
+    case 'obstructing':
+      return 'obstructing the field';
+    case 'timedOut':
+      return 'timed out';
+    default:
+      return bowler ? `b ${bowler}` : '';
+  }
 }

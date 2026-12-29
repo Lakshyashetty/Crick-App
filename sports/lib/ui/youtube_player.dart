@@ -1,0 +1,174 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+
+import '../data/match_video.dart';
+
+/// YouTube only plays inside an app that says who it is, as an https address
+/// made of the Android application id.
+const _appIdentity = 'https://com.actiscore.acticos';
+
+/// Page with YouTube's own player. [videoId] has been checked by
+/// [youtubeVideoId], so it cannot carry any markup.
+String youtubePlayerPage(String videoId) =>
+    '''
+<!DOCTYPE html><html><head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<style>html,body,#player{margin:0;width:100%;height:100%;background:#000;overflow:hidden}</style>
+</head><body><div id="player"></div><script>
+function tell(text) { ActiScore.postMessage(text); }
+var player;
+function onYouTubeIframeAPIReady() {
+  player = new YT.Player('player', {
+    width: '100%', height: '100%', videoId: '$videoId',
+    playerVars: { playsinline: 1, rel: 0, fs: 0, origin: '$_appIdentity' },
+    events: {
+      onReady: function () { tell('ready'); },
+      onError: function (e) { tell('error:' + e.data); }
+    }
+  });
+}
+</script><script src="https://www.youtube.com/iframe_api" onerror="tell('error:network')"></script>
+</body></html>''';
+
+/// What to tell the viewer for an error of the YouTube player.
+String youtubeProblem(String code) => switch (code) {
+  '100' => 'This video is private or has been removed.',
+  '101' || '150' => 'The channel does not allow this video outside YouTube.',
+  _ => 'The video cannot be played here right now.',
+};
+
+/// Opens the YouTube app or the browser; copies the link when neither works.
+Future<void> openInYouTube(BuildContext context, String videoId) async {
+  final messenger = ScaffoldMessenger.of(context);
+  final url = youtubeWatchUrl(videoId);
+  var opened = false;
+  try {
+    opened = await launchUrl(
+      Uri.parse(url),
+      mode: LaunchMode.externalApplication,
+    );
+  } catch (_) {
+    // No app can open it.
+  }
+  if (opened) return;
+  await Clipboard.setData(ClipboardData(text: url));
+  messenger.showSnackBar(
+    const SnackBar(content: Text('YouTube could not be opened. Link copied.')),
+  );
+}
+
+class YouTubePlayer extends StatefulWidget {
+  const YouTubePlayer({
+    super.key,
+    required this.videoId,
+    required this.onProblem,
+  });
+
+  final String videoId;
+  final ValueChanged<String> onProblem;
+
+  @override
+  State<YouTubePlayer> createState() => _YouTubePlayerState();
+}
+
+class _YouTubePlayerState extends State<YouTubePlayer>
+    with WidgetsBindingObserver {
+  late final WebViewController _web;
+  Timer? _slow;
+  bool _ready = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _web = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setBackgroundColor(Colors.black)
+      ..addJavaScriptChannel(
+        'ActiScore',
+        onMessageReceived: (message) => _heard(message.message),
+      )
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          // Links in the player open outside, so the match stays on screen.
+          onNavigationRequest: (request) {
+            if (!request.isMainFrame ||
+                request.url.startsWith(_appIdentity) ||
+                request.url.startsWith('about:')) {
+              return NavigationDecision.navigate;
+            }
+            if (mounted) openInYouTube(context, widget.videoId);
+            return NavigationDecision.prevent;
+          },
+        ),
+      );
+    _open();
+  }
+
+  @override
+  void didUpdateWidget(YouTubePlayer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.videoId != widget.videoId) _open();
+  }
+
+  void _open() {
+    _ready = false;
+    _slow?.cancel();
+    _slow = Timer(
+      const Duration(seconds: 25),
+      () => widget.onProblem(youtubeProblem('')),
+    );
+    _web.loadHtmlString(
+      youtubePlayerPage(widget.videoId),
+      baseUrl: _appIdentity,
+    );
+  }
+
+  void _heard(String text) {
+    if (!mounted) return;
+    if (text == 'ready') {
+      _slow?.cancel();
+      setState(() => _ready = true);
+    }
+    if (text.startsWith('error:')) {
+      _slow?.cancel();
+      widget.onProblem(youtubeProblem(text.substring('error:'.length)));
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // YouTube does not allow sound from a hidden player.
+    if (state == AppLifecycleState.paused) {
+      _web.runJavaScript('if (player && player.pauseVideo) player.pauseVideo();');
+    }
+  }
+
+  @override
+  void dispose() {
+    _slow?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    // The page outlives this widget for a moment; an empty one is silent.
+    _web.loadRequest(Uri.parse('about:blank'));
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.expand,
+    children: [
+      WebViewWidget(controller: _web),
+      if (!_ready)
+        const IgnorePointer(
+          child: Center(
+            child: CircularProgressIndicator(color: Colors.white70),
+          ),
+        ),
+    ],
+  );
+}

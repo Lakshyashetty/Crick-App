@@ -28,6 +28,7 @@ test('registration outbox events notify the organiser on submit and the captain 
     for (const suffix of ['1', '2']) {
       await app.request('POST', `/teams/${team.id}/players`, { token, body: { name: `${prefix}${suffix}` } });
     }
+    store.registerTeamPlayers(team.id);
     return team;
   };
   const teamA = await makeTeam(alice.accessToken, 'Alpha XI', 'ALP', 'a');
@@ -99,6 +100,7 @@ test('publishing fixtures notifies approved team captains once per stage', async
   const mk = async (token, name, short, p) => {
     const team = (await app.request('POST', '/teams', { token, body: { name, shortName: short } })).body.team;
     for (const n of ['1', '2']) await app.request('POST', `/teams/${team.id}/players`, { token, body: { name: `${p}${n}` } });
+    store.registerTeamPlayers(team.id);
     return team;
   };
   const teamA = await mk(alice.accessToken, 'Alpha XI', 'ALP', 'a');
@@ -140,6 +142,7 @@ test('fixture reminder enqueues a deduped match.reminder_due notification for bo
   const mk = async (token, name, short, p) => {
     const team = (await app.request('POST', '/teams', { token, body: { name, shortName: short } })).body.team;
     for (const n of ['1', '2']) await app.request('POST', `/teams/${team.id}/players`, { token, body: { name: `${p}${n}` } });
+    store.registerTeamPlayers(team.id);
     return team;
   };
   const teamA = await mk(alice.accessToken, 'Alpha XI', 'ALP', 'a');
@@ -165,7 +168,9 @@ test('fixture reminder enqueues a deduped match.reminder_due notification for bo
   const bobNotes = await app.request('GET', '/me/notifications', { token: bob.accessToken });
   const reminders = bobNotes.body.items.filter((n) => n.type === 'match.reminder_due');
   assert.equal(reminders.length, 1);
-  assert.equal(reminders[0].entityId, fixture.id);
+  // Opens the tournament, where the match is listed.
+  assert.equal(reminders[0].entityId, t.id);
+  assert.equal(reminders[0].title, 'Match reminder');
 
   const second = await app.request('POST', `/tournaments/${t.id}/fixtures/${fixture.id}/remind`, { token: alice.accessToken });
   assert.equal(second.status, 200);

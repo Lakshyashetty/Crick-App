@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../data/models.dart';
+import '../data/team_access.dart';
 import '../state/app_state.dart';
 import 'add_players_screen.dart';
 import 'captain_roles_screen.dart';
@@ -193,17 +194,21 @@ class _SquadSheetState extends State<_SquadSheet> {
                               ),
                             ),
                             const SizedBox(height: 4),
-                            const Text(
-                              'Add at least two players to include this squad.',
+                            Text(
+                              TeamAccess.canEdit(widget.team.id)
+                                  ? 'Add at least two players to include this squad.'
+                                  : 'Ask the captain of this team to add at least two players.',
                               textAlign: TextAlign.center,
-                              style: TextStyle(fontSize: 12, color: flowMuted),
+                              style: const TextStyle(fontSize: 12, color: flowMuted),
                             ),
-                            const SizedBox(height: 14),
-                            FilledButton.icon(
-                              onPressed: _addPlayers,
-                              icon: const Icon(Icons.add_rounded, size: 18),
-                              label: const Text('Add players'),
-                            ),
+                            if (TeamAccess.canEdit(widget.team.id)) ...[
+                              const SizedBox(height: 14),
+                              FilledButton.icon(
+                                onPressed: _addPlayers,
+                                icon: const Icon(Icons.add_rounded, size: 18),
+                                label: const Text('Add players'),
+                              ),
+                            ],
                           ],
                         ),
                       ),
@@ -308,11 +313,12 @@ class _SquadSheetState extends State<_SquadSheet> {
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
               child: Row(
                 children: [
-                  TextButton.icon(
-                    onPressed: _addPlayers,
-                    icon: const Icon(Icons.person_add_alt_1_rounded, size: 17),
-                    label: const Text('Add players'),
-                  ),
+                  if (TeamAccess.canEdit(widget.team.id))
+                    TextButton.icon(
+                      onPressed: _addPlayers,
+                      icon: const Icon(Icons.person_add_alt_1_rounded, size: 17),
+                      label: const Text('Add players'),
+                    ),
                   const Spacer(),
                   SizedBox(
                     width: 132,

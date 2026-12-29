@@ -2,32 +2,57 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../data/api.dart';
+import '../data/fixture.dart';
+import '../data/friendly_error.dart';
 import '../data/models.dart';
 import '../data/mvp_api.dart';
 import '../data/tournament_api.dart';
 import '../data/tournament_stats.dart';
+import '../data/v1_auth_retry.dart';
 import '../state/app_state.dart';
+import 'dispose_on_close.dart';
+import 'fixture_create_screen.dart';
+import 'fixture_list.dart';
+import 'fixture_sheets.dart';
 import 'go_live_chooser.dart';
 import 'match_center_screen.dart';
+import 'match_details_screen.dart';
 import 'match_setup_screen.dart';
 import 'mvp_breakdown_sheet.dart';
+import 'points_breakdown_sheet.dart';
+import 'points_rules_screen.dart';
+import 'public_tournament_screen.dart';
+import 'registration_status_screen.dart';
+import 'scoring_screen.dart';
+import 'start_match_shared.dart';
 import 'teams_screen.dart';
 import 'theme.dart';
+import 'tournament_collab_screens.dart';
 import 'tournament_form_screen.dart';
 import 'tournament_groups_screen.dart';
 import 'widgets.dart';
 
 class TournamentDetailScreen extends StatefulWidget {
-  const TournamentDetailScreen({super.key, required this.tournament});
+  const TournamentDetailScreen({
+    super.key,
+    required this.tournament,
+    this.api,
+    this.initialTab,
+  });
 
   final Tournament tournament;
+  final TournamentApi? api;
+
+  /// Tab to start on, for example 'Registrations'.
+  final String? initialTab;
 
   @override
   State<TournamentDetailScreen> createState() => _TournamentDetailScreenState();
 }
 
-class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
-  final _api = TournamentApi();
+class _TournamentDetailScreenState extends State<TournamentDetailScreen>
+    with TickerProviderStateMixin {
+  late final TournamentApi _api = widget.api ?? TournamentApi();
   late Tournament _tournament = widget.tournament;
   TournamentStats _stats = TournamentStats.empty;
   TournamentMvpResult _mvp = TournamentMvpResult.empty;
@@ -37,7 +62,100 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
   int _matchFilter = 0;
   int _boardMode = 0; // 0 batting, 1 bowling
 
+  Map<String, dynamic> _access = const {
+    'role': 'viewer',
+    'permissions': [],
+    'owner': false,
+    'authenticated': false,
+    'canManageMembers': false,
+    'canManageRegistrations': false,
+    'canManageAnnouncements': false,
+    'canApproveAnnouncements': false,
+    'canSubmitAnnouncements': false,
+    'canManageFixtures': false,
+    'canManageRules': false,
+    'canScoreMatches': false,
+  };
+  List<Map<String, dynamic>> _announcements = [];
+  List<Map<String, dynamic>> _approvedTeams = [];
+  List<Map<String, dynamic>> _members = [];
+  List<Map<String, dynamic>> _invitations = [];
+  List<Map<String, dynamic>> _registrations = [];
+  bool _registrationsLoaded = false;
+
+  /// Teams whose approval, rejection or fee is being saved right now. Only
+  /// their own card waits; the organiser can go on with the other teams.
+  final Set<String> _reviewing = {};
+  int _reviewsDone = 0;
+  FixtureList _schedule = const FixtureList();
+  List<Map<String, dynamic>> _table = [];
+  List<String> _permissionKeys = tournamentPermissionKeys;
+  TabController? _tabController;
+  bool _initialTabShown = false;
+
+  /// False until the server has said what this person may do here.
+  bool _accessKnown = false;
+  bool _collabBusy = false;
+
   String? get _token => AppScope.of(context).session?.token;
+
+  Future<T> _authed<T>(Future<T> Function(String token) call) =>
+      withV1AuthRetry(AppScope.of(context), call);
+
+  bool get _canManageMembers => _access['canManageMembers'] == true;
+  bool get _canManageRegistrations => _access['canManageRegistrations'] == true;
+  bool get _canManageAnnouncements => _access['canManageAnnouncements'] == true;
+  bool get _canApproveAnnouncements => _access['canApproveAnnouncements'] == true;
+  bool get _canSubmitAnnouncements => _access['canSubmitAnnouncements'] == true;
+  /// Buttons that change the tournament are only for its organiser.
+  bool get _canEdit =>
+      _isOwner ||
+      ((_access['permissions'] as List?)?.contains('manage_tournament') ?? false);
+  bool get _canManageRules => _access['canManageRules'] == true;
+  bool get _canAddMatches => _canEdit || _access['canManageFixtures'] == true;
+  bool get _isOwner => _access['role'] == 'owner' || _access['owner'] == true;
+  bool get _isCaptainRole {
+    final role = _access['role']?.toString() ?? '';
+    return role == 'captain' || role == 'manager' || _canSubmitAnnouncements;
+  }
+
+  List<String> get _tabLabels => [
+    'Matches',
+    'Teams',
+    'Points Table',
+    'Leaderboard',
+    'Stats',
+    'Heroes',
+    'Sponsors',
+    'Profile',
+    'Announcements',
+    if (_canManageMembers) 'Members',
+    if (_canManageRegistrations) 'Registrations',
+  ];
+
+  void _syncTabController() {
+    final count = _tabLabels.length;
+    final current = _tabController;
+    if (current != null && current.length == count) return;
+    var oldIndex = current?.index ?? 0;
+    final wanted = _tabLabels.indexOf(widget.initialTab ?? '');
+    if (!_initialTabShown && wanted >= 0) {
+      _initialTabShown = true;
+      oldIndex = wanted;
+    }
+    _tabController = TabController(
+      length: count,
+      vsync: this,
+      initialIndex: oldIndex.clamp(0, count - 1),
+    );
+    current?.dispose();
+  }
+
+  @override
+  void dispose() {
+    _tabController?.dispose();
+    super.dispose();
+  }
 
   @override
   void didChangeDependencies() {
@@ -45,9 +163,289 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
     if (_loading && _matches.isEmpty) _load();
   }
 
+  Future<void> _refreshCollab() async {
+    if (_token == null) return;
+    final id = _tournament.id;
+    Map<String, dynamic> access;
+    try {
+      access = await _authed((t) => _api.access(token: t, id: id));
+    } catch (_) {
+      // Collaboration data is optional; the rest of the detail screen works.
+      if (mounted) setState(() => _accessKnown = true);
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _access = access;
+      _accessKnown = true;
+    });
+
+    final reviewsBefore = _reviewsDone;
+    // Each part shows as soon as it arrives; a failed one keeps what it had.
+    Future<void> part<T>(Future<T> Function() load, void Function(T) show) async {
+      try {
+        final value = await load();
+        if (mounted) setState(() => show(value));
+      } catch (_) {}
+    }
+
+    await Future.wait([
+      part(() => _api.approvedTeams(id), (v) => _approvedTeams = v),
+      part(
+        () => _authed((t) => _api.announcements(token: t, id: id)),
+        (v) => _announcements = v,
+      ),
+      if (_canManageMembers) ...[
+        part(() => _authed((t) => _api.members(t, id)), (v) {
+          _members = v.items;
+          if (v.permissionKeys.isNotEmpty) _permissionKeys = v.permissionKeys;
+        }),
+        part(
+          () => _authed((t) => _api.invitations(t, id)),
+          (v) => _invitations = v,
+        ),
+      ],
+      if (_canManageRegistrations)
+        part(
+          () => _authed((t) => _api.registrations(t, id)),
+          (v) {
+            // A list from before the last review would undo it on screen.
+            if (reviewsBefore != _reviewsDone) return;
+            _registrations = v;
+            _registrationsLoaded = true;
+          },
+        ),
+    ]);
+  }
+
+  Future<void> _loadFixtures() async {
+    try {
+      final schedule = await _api.fixtures(_tournament.id);
+      if (!mounted) return;
+      setState(() => _schedule = schedule);
+      // Points come from league matches, so a pure knockout has no table.
+      final league = schedule.items.any((f) => !schedule.isKnockout(f));
+      final table = league
+          ? await _api.standings(_tournament.id)
+          : const <Map<String, dynamic>>[];
+      if (mounted) setState(() => _table = table);
+    } catch (_) {
+      // The page still works; pulling to refresh tries again.
+    }
+  }
+
+  Future<void> _createSchedule() async {
+    final teams = [
+      for (final entry in _approvedTeams)
+        if (FixtureTeam.fromJson(entry['team']) case final team?) team,
+    ];
+    if (teams.length < 2) {
+      _snack('Approve at least 2 teams first. Open the Registrations tab.');
+      return;
+    }
+    final published = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => FixtureCreateScreen(
+          tournament: _tournament,
+          teams: teams,
+          api: widget.api,
+        ),
+      ),
+    );
+    if (published != true || !mounted) return;
+    _snack('Schedule published. Captains have been informed.');
+    await _loadFixtures();
+  }
+
+  /// Runs one change on the schedule and shows the fresh list.
+  Future<void> _changeSchedule(
+    Future<String> Function(String token) action,
+  ) async {
+    if (_collabBusy) return;
+    setState(() => _collabBusy = true);
+    try {
+      final message = await _authed(action);
+      if (mounted) _snack(message);
+    } catch (error) {
+      if (mounted) _snack(friendlyError(error, 'Could not update the match.'));
+    } finally {
+      if (mounted) setState(() => _collabBusy = false);
+    }
+    await _loadFixtures();
+  }
+
+  Future<bool> _confirm(String title, String message, String action) async =>
+      await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text(title),
+          content: Text(message),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Back'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: Text(action),
+            ),
+          ],
+        ),
+      ) ??
+      false;
+
+  Future<void> _deleteStage(FixtureStage stage) async {
+    final sure = await _confirm(
+      'Delete ${stage.name}?',
+      'All matches of this schedule are removed. Teams stay in the tournament.',
+      'Delete',
+    );
+    if (!sure || !mounted) return;
+    await _changeSchedule((token) async {
+      await _api.deleteFixtureStage(token, _tournament.id, stage.id);
+      return 'Schedule deleted';
+    });
+  }
+
+  Future<void> _openFixture(Fixture fixture) async {
+    if (!_canAddMatches && _access['canScoreMatches'] != true) {
+      return openFixtureScorecard(context, fixture);
+    }
+    final action = await showFixtureActions(
+      context,
+      fixture,
+      canManage: _canAddMatches,
+    );
+    if (action == null || !mounted) return;
+    final id = _tournament.id;
+    switch (action) {
+      case FixtureAction.score:
+        await _scoreFixture(fixture);
+      case FixtureAction.scorecard:
+        await openFixtureScorecard(context, fixture);
+      case FixtureAction.edit:
+        final change = await showFixtureEditor(
+          context,
+          fixture,
+          city: _tournament.city,
+        );
+        if (change == null || !mounted) return;
+        await _changeSchedule((token) async {
+          await _api.updateFixture(
+            token,
+            id,
+            fixture.id,
+            scheduledAt: change.at,
+            venue: change.venue,
+          );
+          return 'Match details saved';
+        });
+      case FixtureAction.result:
+        final result = await showFixtureResult(
+          context,
+          fixture,
+          knockout: _schedule.isKnockout(fixture),
+        );
+        if (result == null || !mounted) return;
+        await _changeSchedule((token) async {
+          await _api.setFixtureResult(
+            token,
+            id,
+            fixture.id,
+            status: result.status,
+            winnerTeamId: result.winnerTeamId,
+          );
+          return 'Result saved';
+        });
+      case FixtureAction.remind:
+        await _changeSchedule((token) async {
+          final count = await _api.remindFixture(token, id, fixture.id);
+          return count == 0
+              ? 'The captains already have a reminder for this match'
+              : 'Reminder sent to $count captain${count == 1 ? '' : 's'}';
+        });
+      case FixtureAction.cancel:
+        final sure = await _confirm(
+          'Cancel this match?',
+          'It stays in the schedule as cancelled. You can reschedule it later.',
+          'Cancel match',
+        );
+        if (!sure || !mounted) return;
+        await _changeSchedule((token) async {
+          await _api.setFixtureResult(token, id, fixture.id, status: 'cancelled');
+          return 'Match cancelled';
+        });
+    }
+  }
+
+  /// Opens scoring with both teams and their registered squads filled in.
+  Future<void> _scoreFixture(Fixture fixture) async {
+    final repo = AppScope.of(context).repository;
+    if (fixture.live) {
+      await _open(ScoringScreen(matchId: fixture.matchId));
+      if (mounted) await _load();
+      return;
+    }
+    setState(() => _collabBusy = true);
+    await repo.refresh();
+    if (!mounted) return;
+    setState(() => _collabBusy = false);
+    final teams = {for (final team in await repo.getTeams()) team.id: team};
+    final teamA = teams[fixture.teamA?.id];
+    final teamB = teams[fixture.teamB?.id];
+    if (!mounted) return;
+    if (teamA == null || teamB == null) {
+      _snack('Could not load both teams. Check your connection and try again.');
+      return;
+    }
+    final draft = StartMatchDraft(
+      mode: StartMatchMode.tournament,
+      tournamentName: _tournament.name,
+    )
+      ..teamA = teamA
+      ..teamB = teamB
+      ..tossWinnerId = teamA.id
+      ..ground = fixture.venue
+      ..linkMatch = (overs) => _authed(
+        (token) => _api.fixtureMatchId(token, _tournament.id, fixture.id, overs: overs),
+      );
+    if (_tournament.city.isNotEmpty) draft.city = _tournament.city;
+    draft.scheduledAt = fixture.scheduledAt ?? draft.scheduledAt;
+    for (final team in [teamA, teamB]) {
+      final players = await repo.getPlayers(teamId: team.id);
+      final entry = _approvedTeams.where(
+        (row) => FixtureTeam.fromJson(row['team'])?.id == team.id,
+      );
+      final squad = {
+        for (final row in entry)
+          for (final player in (row['roster'] as List?) ?? const [])
+            if (player is Map) player['playerId'].toString(),
+      };
+      draft.squads[team.id] = players;
+      draft.selected[team.id] = {
+        for (final player in players)
+          if (squad.isEmpty || squad.contains(player.id)) player.id,
+      };
+    }
+    if (!mounted) return;
+    final matchId = await Navigator.of(context).push<String>(
+      MaterialPageRoute(builder: (_) => MatchDetailsScreen(draft: draft)),
+    );
+    if (matchId == null || !mounted) return;
+    await _open(ScoringScreen(matchId: matchId, fresh: true));
+    if (mounted) await _load();
+  }
+
   Future<void> _load() async {
     final repo = AppScope.of(context).repository;
-    final token = _token;
+    // The organiser's buttons must not wait for scores and statistics.
+    _refreshCollab();
+    _loadFixtures();
+    final detailJob = _token == null
+        ? Future.value(_tournament)
+        : _authed((t) => _api.get(t, _tournament.id)).catchError(
+            (_) => _tournament, // keep the header we already have
+          );
     try {
       final results = await Future.wait([repo.getMatches(), repo.getTeams()]);
       final all = results[0] as List<Match>;
@@ -73,14 +471,7 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
         // MVP points come from the backend engine; the page still works
         // without them when the server is unreachable.
       }
-      Tournament detail = _tournament;
-      if (token != null) {
-        try {
-          detail = await _api.get(token, _tournament.id);
-        } catch (_) {
-          // keep the header we already have
-        }
-      }
+      final detail = await detailJob;
       if (!mounted) return;
       setState(() {
         _tournament = detail;
@@ -117,7 +508,9 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
     final token = _token;
     if (token == null) return;
     try {
-      final updated = await _api.update(token, _tournament.id, payload);
+      final updated = await _authed(
+        (t) => _api.update(t, _tournament.id, payload),
+      );
       if (!mounted) return;
       setState(() => _tournament = updated);
     } catch (error) {
@@ -133,107 +526,272 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    _syncTabController();
+    final labels = _tabLabels;
     return Scaffold(
       backgroundColor: const Color(0xFF101214),
-      body: DefaultTabController(
-        length: 8,
-        child: NestedScrollView(
-          headerSliverBuilder: (context, inner) => [
-            SliverAppBar(
-              pinned: true,
-              expandedHeight: 190,
-              backgroundColor: AppColors.red,
-              foregroundColor: Colors.white,
-              leading: IconButton(
-                tooltip: 'Back',
-                onPressed: () => Navigator.of(context).maybePop(),
-                icon: const Icon(Icons.arrow_back_rounded),
-              ),
-              actions: [
-                IconButton(
-                  tooltip: 'Share tournament',
-                  onPressed: _share,
-                  icon: const Icon(Icons.qr_code_2_rounded),
-                ),
-                IconButton(
-                  tooltip: 'Invite',
-                  onPressed: _share,
-                  icon: const Icon(Icons.ios_share_rounded),
-                ),
-                IconButton(
-                  tooltip: 'Setup',
-                  onPressed: () async {
-                    final updated = await Navigator.of(context)
-                        .push<Tournament>(
-                          MaterialPageRoute(
-                            builder: (_) =>
-                                TournamentFormScreen(existing: _tournament),
-                          ),
-                        );
-                    if (updated != null && mounted) {
-                      setState(() => _tournament = updated);
-                      _load();
-                    }
-                  },
-                  icon: const Icon(Icons.settings_outlined),
-                ),
-              ],
-              flexibleSpace: FlexibleSpaceBar(background: _banner(scheme)),
+      body: NestedScrollView(
+        headerSliverBuilder: (context, inner) => [
+          SliverAppBar(
+            pinned: true,
+            expandedHeight: 190,
+            backgroundColor: AppColors.red,
+            foregroundColor: Colors.white,
+            leading: IconButton(
+              tooltip: 'Back',
+              onPressed: () => Navigator.of(context).maybePop(),
+              icon: const Icon(Icons.arrow_back_rounded),
             ),
-            SliverToBoxAdapter(child: _identity(scheme)),
-            SliverPersistentHeader(
-              pinned: true,
-              delegate: _TabStrip(
-                const TabBar(
-                  isScrollable: true,
-                  tabAlignment: TabAlignment.start,
-                  labelColor: Colors.white,
-                  unselectedLabelColor: Colors.white60,
-                  indicatorColor: AppColors.red,
-                  indicatorWeight: 2.4,
-                  indicatorSize: TabBarIndicatorSize.label,
-                  dividerColor: Color(0xFF23262A),
-                  labelStyle: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w800,
-                  ),
-                  unselectedLabelStyle: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                  ),
-                  tabs: [
-                    Tab(text: 'Matches'),
-                    Tab(text: 'Teams'),
-                    Tab(text: 'Points Table'),
-                    Tab(text: 'Leaderboard'),
-                    Tab(text: 'Stats'),
-                    Tab(text: 'Heroes'),
-                    Tab(text: 'Sponsors'),
-                    Tab(text: 'Profile'),
-                  ],
-                ),
-                height: 46,
+            actions: [
+              IconButton(
+                tooltip: 'Share tournament',
+                onPressed: _share,
+                icon: const Icon(Icons.ios_share_rounded),
               ),
-            ),
-          ],
-          body: _loading
-              ? const Center(child: CircularProgressIndicator())
-              : TabBarView(
-                  children: [
-                    _matchesTab(scheme),
-                    _teamsTab(scheme),
-                    _pointsTab(scheme),
-                    _leaderboardTab(scheme),
-                    _statsTab(scheme),
-                    _heroesTab(scheme),
-                    _sponsorsTab(scheme),
-                    _profileTab(scheme),
-                  ],
+              PopupMenuButton<String>(
+                tooltip: 'Manage tournament',
+                icon: const Icon(Icons.admin_panel_settings_outlined),
+                onSelected: _handleManageAction,
+                itemBuilder: (_) => _manageMenuItems()
+                    .map(
+                      (item) => PopupMenuItem<String>(
+                        value: item.$1,
+                        child: Text(item.$2),
+                      ),
+                    )
+                    .toList(),
+              ),
+            ],
+            flexibleSpace: FlexibleSpaceBar(background: _banner(scheme)),
+          ),
+          SliverToBoxAdapter(child: _identity(scheme)),
+          SliverPersistentHeader(
+            pinned: true,
+            delegate: _TabStrip(
+              TabBar(
+                controller: _tabController,
+                isScrollable: true,
+                tabAlignment: TabAlignment.start,
+                labelColor: Colors.white,
+                unselectedLabelColor: Colors.white60,
+                indicatorColor: AppColors.red,
+                indicatorWeight: 2.4,
+                indicatorSize: TabBarIndicatorSize.label,
+                dividerColor: const Color(0xFF23262A),
+                labelStyle: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w800,
                 ),
-        ),
+                unselectedLabelStyle: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                ),
+                tabs: [for (final label in labels) Tab(text: label)],
+              ),
+              height: 46,
+            ),
+          ),
+        ],
+        body: _loading
+            ? const Center(child: CircularProgressIndicator())
+            : TabBarView(
+                controller: _tabController,
+                children: [
+                  _matchesTab(scheme),
+                  _teamsTab(scheme),
+                  _pointsTab(scheme),
+                  _leaderboardTab(scheme),
+                  _statsTab(scheme),
+                  _heroesTab(scheme),
+                  _sponsorsTab(scheme),
+                  _profileTab(scheme),
+                  _announcementsTab(scheme),
+                  if (_canManageMembers) _membersTab(scheme),
+                  if (_canManageRegistrations) _registrationsTab(scheme),
+                ],
+              ),
       ),
     );
   }
+
+  List<(String, String)> _manageMenuItems() {
+    final role = _access['role']?.toString() ?? 'viewer';
+    final items = <(String, String)>[];
+    if (_token != null && !_accessKnown) return const [('share', 'Share Tournament')];
+    if (_isOwner) {
+      items.addAll([
+        ('edit', 'Manage Tournament'),
+        ('members', 'Manage Members'),
+        ('registrations', 'Registration Requests'),
+        ('announcements', 'Announcements'),
+        ('members', 'Invite Officials'),
+        ('edit', 'Tournament Settings'),
+      ]);
+      if (_tournament.isDraft) items.add(('publish', 'Publish Tournament'));
+      if ((_tournament.isPublished || _tournament.isInProgress) &&
+          !_tournament.registrationOpen) {
+        items.add(('open_registration', 'Open Registration'));
+      }
+      if (_tournament.registrationOpen) {
+        items.add(('close_registration', 'Close Registration'));
+      }
+    } else if (role == 'co_organizer' || role == 'scorer') {
+      if (_canManageMembers) {
+        items.addAll([
+          ('members', 'Manage Members'),
+          ('members', 'Invite Officials'),
+        ]);
+      }
+      if (_canManageRegistrations) {
+        items.add(('registrations', 'Registration Requests'));
+      }
+      if (_canManageAnnouncements || _canApproveAnnouncements || _canSubmitAnnouncements) {
+        items.add(('announcements', 'Announcements'));
+      }
+      if (_canSubmitAnnouncements && !_canManageAnnouncements) {
+        items.add(('new_announcement', 'Submit Announcement'));
+      }
+    } else if (_isCaptainRole) {
+      items.addAll([
+        ('register_team', 'Register Team'),
+        ('manage_team', 'Manage My Team'),
+        ('manage_team', 'Add Players'),
+        ('my_registration', 'My Registration'),
+        ('new_announcement', 'Submit Announcement'),
+      ]);
+    }
+    if (_token != null && !items.any((item) => item.$1 == 'register_team')) {
+      items.add(('register_team', 'Register Team'));
+    }
+    if (_token != null && !items.any((item) => item.$1 == 'my_registration')) {
+      items.add(('my_registration', 'My Registration'));
+    }
+    items.add(('share', 'Share Tournament'));
+    return items;
+  }
+
+  Future<void> _handleManageAction(String action) async {
+    switch (action) {
+      case 'edit':
+        final updated = await Navigator.of(context).push<Tournament>(
+          MaterialPageRoute(
+            builder: (_) => TournamentFormScreen(existing: _tournament),
+          ),
+        );
+        if (updated != null && mounted) {
+          setState(() => _tournament = updated);
+          _load();
+        }
+        break;
+      case 'members':
+        final token = _token;
+        if (token == null) return;
+        await Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => TournamentMembersScreen(
+              tournamentId: _tournament.id,
+              tournamentName: _tournament.name,
+              api: _api,
+              token: token,
+            ),
+          ),
+        );
+        if (mounted) _refreshCollab();
+        break;
+      case 'registrations':
+        _switchToTab('Registrations');
+        break;
+      case 'announcements':
+        _switchToTab('Announcements');
+        break;
+      case 'new_announcement':
+        await _openAnnouncementComposer();
+        break;
+      case 'register_team':
+        await Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => PublicTournamentScreen(tournamentId: _tournament.id),
+          ),
+        );
+        if (mounted) _load();
+        break;
+      case 'manage_team':
+        await _open(const TeamsScreen());
+        if (mounted) _load();
+        break;
+      case 'my_registration':
+        await _showMyRegistrations();
+        break;
+      case 'publish':
+        await _publishTournament();
+        break;
+      case 'open_registration':
+        await _setRegistrationOpen(true);
+        break;
+      case 'close_registration':
+        await _setRegistrationOpen(false);
+        break;
+      case 'share':
+        await _share();
+        break;
+    }
+  }
+
+  void _switchToTab(String label) {
+    final index = _tabLabels.indexOf(label);
+    if (index < 0 || _tabController == null) return;
+    _tabController!.animateTo(index);
+  }
+
+  Future<void> _publishTournament() async {
+    final token = _token;
+    if (token == null) return;
+    setState(() => _collabBusy = true);
+    try {
+      final updated = await _authed(
+        (t) => _api.publish(t, _tournament.id),
+      );
+      if (!mounted) return;
+      setState(() {
+        _tournament = updated;
+        _collabBusy = false;
+      });
+      _snack('Tournament published');
+      await _refreshCollab();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _collabBusy = false);
+      _snack(error is TournamentApiException ? error.message : 'Could not publish the tournament.');
+    }
+  }
+
+  Future<void> _setRegistrationOpen(bool open) async {
+    final token = _token;
+    if (token == null) return;
+    setState(() => _collabBusy = true);
+    try {
+      final updated = await _authed(
+        (t) => open
+            ? _api.openRegistration(t, _tournament.id)
+            : _api.closeRegistration(t, _tournament.id),
+      );
+      if (!mounted) return;
+      setState(() {
+        _tournament = updated;
+        _collabBusy = false;
+      });
+      _snack(open ? 'Registration is open' : 'Registration closed');
+      await _refreshCollab();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _collabBusy = false);
+      _snack(error is TournamentApiException ? error.message : 'Could not update registration.');
+    }
+  }
+
+  Future<void> _showMyRegistrations() => _open(
+    RegistrationStatusScreen(tournamentId: _tournament.id, api: widget.api),
+  );
 
   Widget _banner(ColorScheme scheme) {
     return Stack(
@@ -304,7 +862,7 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  '${_matches.length} match${_matches.length == 1 ? '' : 'es'} Â· ${_tournament.category}',
+                  '$_matchTotal match${_matchTotal == 1 ? '' : 'es'} · ${_tournament.category}',
                   style: TextStyle(
                     fontSize: 10.5,
                     color: scheme.onSurfaceVariant,
@@ -362,46 +920,57 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
     showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
-      builder: (sheetContext) => Padding(
-        padding: const EdgeInsets.fromLTRB(20, 4, 20, 28),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'Tournament setup help',
-              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              'Add rounds, groups and teams from the Points Table tab. '
-              'Matches you score with this tournament name appear here '
-              'automatically.',
-              style: TextStyle(
-                fontSize: 12,
-                height: 1.45,
-                color: Theme.of(sheetContext).colorScheme.onSurfaceVariant,
+      isScrollControlled: true,
+      builder: (sheetContext) => SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 28),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Tournament setup help',
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
               ),
-            ),
-            const SizedBox(height: 14),
-            FilledButton.icon(
-              onPressed: () {
-                Clipboard.setData(
-                  const ClipboardData(text: 'support@acticossportsandevents.com'),
-                );
-                Navigator.pop(sheetContext);
-                _snack('Support email copied');
-              },
-              icon: const Icon(Icons.mail_outline_rounded),
-              label: const Text('Copy support email'),
-            ),
-          ],
+              const SizedBox(height: 8),
+              Text(
+                'Add rounds, groups and teams from the Points Table tab. '
+                'Matches you score with this tournament name appear here '
+                'automatically.',
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.45,
+                  color: Theme.of(sheetContext).colorScheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 14),
+              FilledButton.icon(
+                onPressed: () {
+                  Clipboard.setData(
+                    const ClipboardData(text: 'support@acticossportsandevents.com'),
+                  );
+                  Navigator.pop(sheetContext);
+                  _snack('Support email copied');
+                },
+                icon: const Icon(Icons.mail_outline_rounded),
+                label: const Text('Copy support email'),
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 
   // ---------------------------------------------------------------- matches
+  /// Matches in the schedule plus any others played under this tournament.
+  int get _matchTotal {
+    final games = _schedule.items.where((fixture) => !fixture.bye).toList();
+    final ids = {for (final fixture in games) fixture.matchId};
+    return games.length + _matches.where((m) => !ids.contains(m.id)).length;
+  }
+
   List<Match> get _filteredMatches => _matches.where((m) {
     return switch (_matchFilter) {
       1 => m.status == MatchStatus.live,
@@ -412,13 +981,45 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
   }).toList();
 
   Widget _matchesTab(ColorScheme scheme) {
-    final items = _filteredMatches;
+    final scheduled = {for (final fixture in _schedule.items) fixture.matchId};
+    final items = _filteredMatches
+        .where((match) => !scheduled.contains(match.id))
+        .toList();
+    final fixtures = _schedule.items
+        .where(
+          (fixture) => switch (_matchFilter) {
+            1 => fixture.live,
+            2 => fixture.upcoming,
+            3 => fixture.finished,
+            _ => true,
+          },
+        )
+        .toList();
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
       children: [
         _chipRow(scheme, const ['Filters', 'Live', 'Upcoming', 'Past']),
+        if (_collabBusy) const LinearProgressIndicator(minHeight: 2),
         const SizedBox(height: 14),
-        if (items.isEmpty)
+        if (fixtures.isNotEmpty)
+          FixtureSections(
+            fixtures: fixtures,
+            stages: _schedule.stages,
+            onTap: _openFixture,
+            onDeleteStage: _canAddMatches && _matchFilter == 0
+                ? _deleteStage
+                : null,
+          ),
+        if (_schedule.items.isNotEmpty && _canAddMatches && _matchFilter == 0)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 14),
+            child: OutlinedButton.icon(
+              onPressed: _createSchedule,
+              icon: const Icon(Icons.add_rounded, size: 18),
+              label: const Text('Add more matches'),
+            ),
+          ),
+        if (items.isEmpty && fixtures.isEmpty)
           Padding(
             padding: const EdgeInsets.only(top: 30),
             child: Column(
@@ -430,29 +1031,33 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
                 ),
                 const SizedBox(height: 14),
                 Text(
-                  _matches.isEmpty
-                      ? 'Matches will show up here once the organiser adds them.'
+                  _matches.isEmpty && _schedule.items.isEmpty
+                      ? (_canAddMatches
+                            ? 'No matches yet.'
+                            : 'Matches will show up here once the organiser adds them.')
                       : 'No matches in this filter.',
                   textAlign: TextAlign.center,
                   style: const TextStyle(fontSize: 12.5),
                 ),
-                const SizedBox(height: 18),
-                SizedBox(
-                  width: double.infinity,
-                  height: 46,
-                  child: FilledButton(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: AppColors.teal,
-                      foregroundColor: Colors.white,
+                if (_canAddMatches) ...[
+                  const SizedBox(height: 18),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 46,
+                    child: FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: AppColors.teal,
+                        foregroundColor: Colors.white,
+                      ),
+                      onPressed: _createSchedule,
+                      child: const Text('Create schedule'),
                     ),
-                    onPressed: () => _open(const MatchSetupScreen()),
-                    child: const Text('Schedule'),
                   ),
-                ),
-                TextButton(
-                  onPressed: () => _open(const MatchSetupScreen()),
-                  child: const Text('Start a match'),
-                ),
+                  TextButton(
+                    onPressed: () => _open(const MatchSetupScreen()),
+                    child: const Text('Start a match'),
+                  ),
+                ],
               ],
             ),
           )
@@ -505,7 +1110,7 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
                   _dayLabel(match.createdAt),
                   '${match.overs} Ov',
                   if (match.venue.isNotEmpty) match.venue,
-                ].join(' Â· '),
+                ].join(' · '),
                 maxLines: 2,
                 style: TextStyle(fontSize: 10, color: scheme.onSurfaceVariant),
               ),
@@ -548,6 +1153,31 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
 
   // ------------------------------------------------------------------ teams
   Widget _teamsTab(ColorScheme scheme) {
+    if (_approvedTeams.isNotEmpty) {
+      return RefreshIndicator(
+        onRefresh: _refreshCollab,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: SectionHeader(
+                    title:
+                        'Approved teams (${_approvedTeams.length})',
+                  ),
+                ),
+                TextButton(onPressed: _share, child: const Text('Invite')),
+              ],
+            ),
+            const SizedBox(height: 4),
+            for (final entry in _approvedTeams)
+              _approvedTeamCard(scheme, entry),
+          ],
+        ),
+      );
+    }
+
     final ids = <String>{};
     for (final match in _matches) {
       ids
@@ -567,14 +1197,18 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
             color: scheme.onSurfaceVariant.withValues(alpha: 0.6),
           ),
           const SizedBox(height: 16),
-          const Text(
-            'Invite Captains to Add Teams',
+          Text(
+            _canManageRegistrations
+                ? 'Invite Captains to Add Teams'
+                : 'No approved teams yet',
             textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
+            style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
           ),
           const SizedBox(height: 6),
           Text(
-            'Save time! Share this link with captains, and they\'ll add their teams and players.',
+            _canManageRegistrations
+                ? 'Save time! Share this link with captains, and they\'ll add their teams and players.'
+                : 'Teams appear here after the organiser approves them.',
             textAlign: TextAlign.center,
             style: TextStyle(
               fontSize: 11.5,
@@ -582,28 +1216,20 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
               color: scheme.onSurfaceVariant,
             ),
           ),
-          const SizedBox(height: 18),
-          SizedBox(
-            height: 46,
-            child: FilledButton(
-              style: FilledButton.styleFrom(
-                backgroundColor: AppColors.teal,
-                foregroundColor: Colors.white,
+          if (_canManageRegistrations) ...[
+            const SizedBox(height: 18),
+            SizedBox(
+              height: 46,
+              child: FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: AppColors.teal,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: _share,
+                child: const Text('SHARE WITH CAPTAINS'),
               ),
-              onPressed: _share,
-              child: const Text('SHARE WITH CAPTAINS'),
             ),
-          ),
-          const SizedBox(height: 6),
-          TextButton(
-            onPressed: () => _open(const TeamsScreen()),
-            child: const Text('ADD MANUALLY'),
-          ),
-          const SizedBox(height: 20),
-          TextButton(
-            onPressed: _share,
-            child: const Text('Looking for more teams?'),
-          ),
+          ],
         ],
       );
     }
@@ -652,24 +1278,128 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
               ),
             ),
           ),
-        TextButton(
-          onPressed: () => _open(const TeamsScreen()),
-          child: const Text('Add another team'),
-        ),
       ],
+    );
+  }
+
+  Widget _approvedTeamCard(ColorScheme scheme, Map<String, dynamic> entry) {
+    final teamMap = entry['team'] is Map
+        ? Map<String, dynamic>.from(entry['team'] as Map)
+        : <String, dynamic>{};
+    final roster = (entry['roster'] as List?)
+            ?.whereType<Map>()
+            .map((item) => Map<String, dynamic>.from(item))
+            .toList() ??
+        const <Map<String, dynamic>>[];
+    final name = teamMap['name']?.toString() ?? 'Team';
+    final shortName = teamMap['shortName']?.toString() ?? '';
+    final team = Team(
+      id: teamMap['id']?.toString() ?? '',
+      name: name,
+      shortName: shortName,
+      colorValue: (teamMap['color'] as num?)?.toInt() ?? 0xFF1B5E20,
+    );
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainer,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              TeamBadge(team: team, size: 38),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      name,
+                      maxLines: 2,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    if (shortName.isNotEmpty)
+                      Text(
+                        shortName,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              Pill(
+                text: '${roster.length} PLAYERS',
+                color: AppColors.teal,
+              ),
+            ],
+          ),
+          if (roster.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final player in roster)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: scheme.surfaceContainerHigh,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      '${player['name'] ?? 'Player'}${(player['role']?.toString().isNotEmpty ?? false) ? ' · ${playerRoleLabel(player['role'])}' : ''}',
+                      style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ],
+      ),
     );
   }
 
   // ----------------------------------------------------------- points table
   Widget _pointsTab(ColorScheme scheme) {
-    final standings = _stats.standings;
+    final standings = _table.isNotEmpty
+        ? [
+            for (final row in _table)
+              (
+                name: '${row['teamName'] ?? 'Team'}',
+                played: '${row['played'] ?? 0}',
+                won: '${row['won'] ?? 0}',
+                lost: '${row['lost'] ?? 0}',
+                points: '${row['points'] ?? 0}',
+                nrr: '${row['nrrText'] ?? ''}',
+              ),
+          ]
+        : [
+            for (final row in _stats.standings)
+              (
+                name: row.teamName,
+                played: '${row.played}',
+                won: '${row.won}',
+                lost: '${row.lost}',
+                points: '${row.points}',
+                nrr: row.nrrText,
+              ),
+          ];
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
       children: [
         Row(
           children: [
             const Expanded(child: SectionHeader(title: 'Points table')),
-            TextButton.icon(
+            if (_canEdit) TextButton.icon(
               onPressed: () async {
                 await _open(TournamentGroupsScreen(tournament: _tournament));
                 if (mounted) _load();
@@ -695,25 +1425,22 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
                   textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 12.5),
                 ),
-                const SizedBox(height: 18),
-                SizedBox(
-                  width: double.infinity,
-                  height: 46,
-                  child: FilledButton(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: AppColors.teal,
-                      foregroundColor: Colors.white,
+                if (_canEdit) ...[
+                  const SizedBox(height: 18),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 46,
+                    child: FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: AppColors.teal,
+                        foregroundColor: Colors.white,
+                      ),
+                      onPressed: () =>
+                          _open(TournamentGroupsScreen(tournament: _tournament)),
+                      child: const Text('Create Points Table'),
                     ),
-                    onPressed: () =>
-                        _open(TournamentGroupsScreen(tournament: _tournament)),
-                    child: const Text('Create Points Table'),
                   ),
-                ),
-                const SizedBox(height: 6),
-                TextButton(
-                  onPressed: _editBonusPoints,
-                  child: const Text('Set up bonus points'),
-                ),
+                ],
               ],
             ),
           )
@@ -738,17 +1465,23 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
                 ),
                 const SizedBox(height: 6),
                 for (var i = 0; i < standings.length; i++)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 6),
-                    child: Row(
-                      children: [
-                        _cell('${i + 1}. ${standings[i].teamName}', flex: 4),
-                        _cell('${standings[i].played}'),
-                        _cell('${standings[i].won}'),
-                        _cell('${standings[i].lost}'),
-                        _cell('${standings[i].points}'),
-                        _cell(standings[i].nrrText, flex: 2),
-                      ],
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _table.isEmpty
+                        ? null
+                        : () => showPointsBreakdown(context, _table[i]),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      child: Row(
+                        children: [
+                          _cell('${i + 1}. ${standings[i].name}', flex: 4),
+                          _cell(standings[i].played),
+                          _cell(standings[i].won),
+                          _cell(standings[i].lost),
+                          _cell(standings[i].points),
+                          _cell(standings[i].nrr, flex: 2),
+                        ],
+                      ),
                     ),
                   ),
               ],
@@ -756,8 +1489,18 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
           ),
           const SizedBox(height: 10),
           Text(
-            'Points and NRR update after every completed match.',
+            _table.isEmpty
+                ? 'Points and NRR update after every completed match.'
+                : 'Points and NRR update after every completed match. Tap a team to see where its points come from.',
             style: TextStyle(fontSize: 10.5, color: scheme.onSurfaceVariant),
+          ),
+        ],
+        if (_canManageRules) ...[
+          const SizedBox(height: 14),
+          OutlinedButton.icon(
+            onPressed: _openPointsRules,
+            icon: const Icon(Icons.tune_rounded, size: 18),
+            label: const Text('Points and bonus rules'),
           ),
         ],
       ],
@@ -781,35 +1524,9 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
     );
   }
 
-  void _editBonusPoints() {
-    final controller = TextEditingController();
-    showDialog<void>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Bonus points'),
-        content: TextField(
-          controller: controller,
-          keyboardType: TextInputType.number,
-          decoration: const InputDecoration(
-            labelText: 'Bonus points per team',
-            helperText: 'Applied when a team wins a bonus-eligible match.',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () {
-              Navigator.pop(dialogContext);
-              _snack('Bonus points will apply once playoff rounds are set.');
-            },
-            child: const Text('Save'),
-          ),
-        ],
-      ),
-    );
+  Future<void> _openPointsRules() async {
+    await _open(PointsRulesScreen(tournamentId: _tournament.id));
+    if (mounted) _loadFixtures();
   }
 
   // ------------------------------------------------------------- leaderboard
@@ -825,7 +1542,7 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
             .map(
               (row) => (
                 name: row.name,
-                detail: '${row.wickets} wkts Â· ${row.economyText} econ',
+                detail: '${row.wickets} wkts · ${row.economyText} econ',
               ),
             )
       else if (mode == 2)
@@ -838,7 +1555,7 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
             .map(
               (row) => (
                 name: row.name,
-                detail: '${row.runs} runs Â· ${row.strikeRateText} SR',
+                detail: '${row.runs} runs · ${row.strikeRateText} SR',
               ),
             ),
     ];
@@ -1080,13 +1797,15 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
             color: scheme.onSurfaceVariant.withValues(alpha: 0.6),
           ),
           const SizedBox(height: 16),
-          const Text(
-            'Give recognition to the best players of your tournament. Set best player, batter, and bowler of the tournament after your final match here.',
+          Text(
+            _canEdit
+                ? 'Give recognition to the best players of your tournament. Set best player, batter, and bowler of the tournament after your final match here.'
+                : 'The best player, batter and bowler appear here after the final match.',
             textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 12, height: 1.45),
+            style: const TextStyle(fontSize: 12, height: 1.45),
           ),
           const SizedBox(height: 18),
-          if (suggested != null) ...[
+          if (_canEdit && suggested != null) ...[
             Container(
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
@@ -1147,7 +1866,7 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
               onPressed: _pickHeroes,
               child: const Text('Pick manually'),
             ),
-          ] else
+          ] else if (_canEdit)
             SizedBox(
               height: 46,
               child: FilledButton(
@@ -1206,7 +1925,8 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
               ],
             ),
           ),
-        TextButton(onPressed: _pickHeroes, child: const Text('Change heroes')),
+        if (_canEdit)
+          TextButton(onPressed: _pickHeroes, child: const Text('Change heroes')),
       ],
     );
   }
@@ -1334,19 +2054,21 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
             color: scheme.onSurfaceVariant.withValues(alpha: 0.6),
           ),
           const SizedBox(height: 16),
-          const Text(
-            'Add your sponsors',
+          Text(
+            _canEdit ? 'Add your sponsors' : 'No sponsors yet',
             textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
+            style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
           ),
           const SizedBox(height: 6),
           Text(
-            'Promote local brands on your tournament page.',
+            _canEdit
+                ? 'Promote local brands on your tournament page.'
+                : 'Tournament sponsors appear here.',
             textAlign: TextAlign.center,
             style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
           ),
           const SizedBox(height: 18),
-          SizedBox(
+          if (_canEdit) SizedBox(
             height: 46,
             child: FilledButton(
               style: FilledButton.styleFrom(
@@ -1390,7 +2112,8 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
               ],
             ),
           ),
-        TextButton(onPressed: _addSponsor, child: const Text('Add sponsor')),
+        if (_canEdit)
+          TextButton(onPressed: _addSponsor, child: const Text('Add sponsor')),
       ],
     );
   }
@@ -1399,7 +2122,9 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
     final name = TextEditingController();
     final saved = await showDialog<bool>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
+      builder: (dialogContext) => DisposeOnClose(
+        notifiers: [name],
+        child: AlertDialog(
         title: const Text('Add sponsor'),
         content: TextField(
           controller: name,
@@ -1418,6 +2143,7 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
           ),
         ],
       ),
+      ),
     );
     if (saved == true && mounted) {
       final list = [
@@ -1426,7 +2152,6 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
       ];
       await _savePatch({'sponsors': list});
     }
-    name.dispose();
   }
 
   // ----------------------------------------------------------------- profile
@@ -1434,6 +2159,7 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
       children: [
+        if (_canEdit) ...[
         const SectionHeader(title: 'Tournament setup help'),
         Container(
           padding: const EdgeInsets.all(14),
@@ -1496,7 +2222,10 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
           ),
         ),
         const SizedBox(height: 18),
-        const SectionHeader(title: 'Organiser details'),
+        ],
+        SectionHeader(
+          title: _canEdit ? 'Organiser details' : 'Tournament details',
+        ),
         Container(
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(
@@ -1505,9 +2234,12 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
           ),
           child: Column(
             children: [
-              _detailRow('Name', _tournament.organiserName),
-              _detailRow('Number', _tournament.organiserNumber),
-              _detailRow('Email', _tournament.organiserEmail),
+              // The server shares contact details with the organiser only.
+              if (_canEdit) ...[
+                _detailRow('Name', _tournament.organiserName),
+                _detailRow('Number', _tournament.organiserNumber),
+                _detailRow('Email', _tournament.organiserEmail),
+              ],
               _detailRow('City', _tournament.city),
               _detailRow('Ground', _tournament.ground),
               _detailRow('Category', _tournament.category),
@@ -1516,6 +2248,7 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
             ],
           ),
         ),
+        if (_canEdit) ...[
         const SizedBox(height: 18),
         const SectionHeader(title: 'Setup progress'),
         _progressTile(
@@ -1561,7 +2294,864 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
           },
           child: const Text('Edit tournament details'),
         ),
+        ],
       ],
+    );
+  }
+
+  /* ---------------------------------------------------- announcements tab */
+
+  String _millisLabel(Object? value) {
+    final millis = (value as num?)?.toInt();
+    if (millis == null || millis <= 0) return '';
+    final d = DateTime.fromMillisecondsSinceEpoch(millis).toLocal();
+    const months = [
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
+    ];
+    final hh = d.hour.toString().padLeft(2, '0');
+    final mm = d.minute.toString().padLeft(2, '0');
+    return '${d.day} ${months[d.month - 1]} ${d.year}, $hh:$mm';
+  }
+
+  Widget _announcementsTab(ColorScheme scheme) {
+    final canCreate = _canManageAnnouncements || _canSubmitAnnouncements;
+    return RefreshIndicator(
+      onRefresh: _refreshCollab,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
+        children: [
+          Row(
+            children: [
+              const Expanded(child: SectionHeader(title: 'Announcements')),
+              if (canCreate)
+                FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: AppColors.red,
+                    foregroundColor: Colors.white,
+                    minimumSize: const Size(0, 38),
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                  ),
+                  onPressed: _collabBusy ? null : _openAnnouncementComposer,
+                  icon: const Icon(Icons.campaign_rounded, size: 16),
+                  label: Text(
+                    _canManageAnnouncements ? 'New' : 'Submit',
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (_announcements.isEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 40),
+              child: Column(
+                children: [
+                  Icon(
+                    Icons.campaign_outlined,
+                    size: 42,
+                    color: scheme.onSurfaceVariant.withValues(alpha: 0.6),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    canCreate
+                        ? 'No announcements yet. Share an update with teams and players.'
+                        : 'No announcements have been published yet.',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 12.5),
+                  ),
+                ],
+              ),
+            )
+          else
+            for (final announcement in _announcements)
+              _announcementCard(scheme, announcement),
+        ],
+      ),
+    );
+  }
+
+  Widget _announcementCard(ColorScheme scheme, Map<String, dynamic> a) {
+    final status = a['status']?.toString() ?? 'published';
+    final category = a['category']?.toString() ?? 'general';
+    final createdBy = a['createdBy']?.toString() ?? '';
+    final userId = AppScope.of(context).userId;
+    final isMine = createdBy.isNotEmpty && createdBy == userId;
+    final manager = _canManageAnnouncements || _canApproveAnnouncements;
+    final canCreatorEdit =
+        isMine &&
+        _canSubmitAnnouncements &&
+        const ['draft', 'pending_approval', 'rejected'].contains(status);
+    final canEdit = _canManageAnnouncements || canCreatorEdit;
+    final canDelete = _canManageAnnouncements || canCreatorEdit;
+    final rejection = a['rejectionReason']?.toString() ?? '';
+    final imageUrl = a['imageUrl']?.toString() ?? '';
+    final attachment = a['attachmentUrl']?.toString() ?? '';
+    final publishedAt = a['publishedAt'];
+    final createdAt = a['createdAt'];
+    final publishedMs = (publishedAt as num?)?.toInt();
+    final scheduled =
+        status == 'published' &&
+        publishedMs != null &&
+        publishedMs > DateTime.now().millisecondsSinceEpoch;
+    final dateText = _millisLabel(publishedAt ?? createdAt);
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainer,
+        borderRadius: BorderRadius.circular(16),
+        border: a['pinned'] == true
+            ? Border.all(color: AppColors.teal.withValues(alpha: 0.6))
+            : null,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (a['pinned'] == true)
+                const Padding(
+                  padding: EdgeInsets.only(right: 6, top: 2),
+                  child: Icon(Icons.push_pin_rounded, size: 15, color: AppColors.teal),
+                ),
+              Expanded(
+                child: Text(
+                  a['title']?.toString() ?? 'Announcement',
+                  style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+                ),
+              ),
+              if (status != 'published' || scheduled || manager)
+                Padding(
+                  padding: const EdgeInsets.only(left: 8),
+                  child: Pill(
+                    text: scheduled
+                        ? 'SCHEDULED'
+                        : announcementStatusLabel(status).toUpperCase(),
+                    color: scheduled
+                        ? AppColors.amber
+                        : status == 'published'
+                        ? AppColors.green
+                        : status == 'rejected'
+                        ? AppColors.red
+                        : status == 'pending_approval'
+                        ? AppColors.teal
+                        : AppColors.grey,
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 3,
+            children: [
+              Pill(
+                text: announcementCategoryLabel(category).toUpperCase(),
+                color: AppColors.teal,
+              ),
+              Text(
+                scheduled ? 'Scheduled for $dateText' : dateText,
+                style: TextStyle(fontSize: 10.5, color: scheme.onSurfaceVariant),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            a['message']?.toString() ?? '',
+            style: const TextStyle(fontSize: 12.5, height: 1.45),
+          ),
+          if (imageUrl.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(12),
+              child: Image.network(
+                imageUrl,
+                height: 150,
+                width: double.infinity,
+                fit: BoxFit.cover,
+                errorBuilder: (_, _, _) => const SizedBox.shrink(),
+              ),
+            ),
+          ],
+          if (attachment.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            InkWell(
+              onTap: () {
+                Clipboard.setData(ClipboardData(text: attachment));
+                _snack('Attachment link copied');
+              },
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.attach_file_rounded, size: 14, color: AppColors.teal),
+                  SizedBox(width: 3),
+                  Text(
+                    'Copy attachment link',
+                    style: TextStyle(fontSize: 11, color: AppColors.teal),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (status == 'rejected' && rejection.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text(
+              'Rejected: $rejection',
+              style: const TextStyle(fontSize: 11.5, color: AppColors.red),
+            ),
+          ],
+          const SizedBox(height: 6),
+          Text(
+            'By ${a['createdByName']?.toString().isNotEmpty == true ? a['createdByName'] : 'Tournament organiser'}',
+            style: TextStyle(fontSize: 10.5, color: scheme.onSurfaceVariant),
+          ),
+          if (canEdit || canDelete || manager) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: [
+                if (_canApproveAnnouncements && status == 'pending_approval') ...[
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(0, 34),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      backgroundColor: AppColors.green,
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: _collabBusy
+                        ? null
+                        : () => _runAnnouncementAction(
+                            () => _authed(
+                              (t) => _api.approveAnnouncement(
+                                t,
+                                _tournament.id,
+                                a['id'].toString(),
+                              ),
+                            ),
+                            success: 'Announcement approved',
+                          ),
+                    child: const Text('Approve', style: TextStyle(fontSize: 11)),
+                  ),
+                  OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(0, 34),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                    ),
+                    onPressed: _collabBusy ? null : () => _rejectAnnouncement(a),
+                    child: const Text('Reject', style: TextStyle(fontSize: 11)),
+                  ),
+                ],
+                if (manager && const ['approved', 'draft'].contains(status))
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(0, 34),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      backgroundColor: AppColors.teal,
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: _collabBusy
+                        ? null
+                        : () => _runAnnouncementAction(
+                            () => _authed(
+                              (t) => _api.publishAnnouncement(
+                                t,
+                                _tournament.id,
+                                a['id'].toString(),
+                              ),
+                            ),
+                            success: 'Announcement published',
+                          ),
+                    child: const Text('Publish', style: TextStyle(fontSize: 11)),
+                  ),
+                if (canEdit)
+                  TextButton(
+                    onPressed: _collabBusy
+                        ? null
+                        : () => _openAnnouncementComposer(existing: a),
+                    child: const Text('Edit', style: TextStyle(fontSize: 11.5)),
+                  ),
+                if (_canManageAnnouncements && status == 'published')
+                  TextButton(
+                    onPressed: _collabBusy
+                        ? null
+                        : () => _runAnnouncementAction(
+                            () => _authed(
+                              (t) => _api.updateAnnouncement(
+                                t,
+                                _tournament.id,
+                                a['id'].toString(),
+                                {'status': 'archived'},
+                              ),
+                            ),
+                            success: 'Announcement archived',
+                          ),
+                    child: const Text('Archive', style: TextStyle(fontSize: 11.5)),
+                  ),
+                if (canDelete)
+                  TextButton(
+                    onPressed: _collabBusy ? null : () => _deleteAnnouncement(a),
+                    child: const Text(
+                      'Delete',
+                      style: TextStyle(fontSize: 11.5, color: AppColors.red),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Future<void> _openAnnouncementComposer({Map<String, dynamic>? existing}) async {
+    final token = _token;
+    if (token == null) {
+      _snack('Sign in to manage announcements.');
+      return;
+    }
+    final saved = await showAnnouncementComposer(
+      context,
+      api: _api,
+      token: token,
+      tournamentId: _tournament.id,
+      access: _access,
+      existing: existing,
+    );
+    if (saved && mounted) {
+      _snack(existing == null ? 'Announcement saved' : 'Announcement updated');
+      await _refreshCollab();
+    }
+  }
+
+  Future<void> _runAnnouncementAction(
+    Future<dynamic> Function() action, {
+    String? success,
+  }) async {
+    if (_token == null) return;
+    setState(() => _collabBusy = true);
+    try {
+      await action();
+      if (!mounted) return;
+      setState(() => _collabBusy = false);
+      if (success != null) _snack(success);
+      await _refreshCollab();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _collabBusy = false);
+      _snack(error is TournamentApiException ? error.message : 'Action failed.');
+    }
+  }
+
+  Future<void> _rejectAnnouncement(Map<String, dynamic> announcement) async {
+    final controller = TextEditingController();
+    final reason = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Reject announcement'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLines: 3,
+          decoration: const InputDecoration(
+            labelText: 'Reason (shared with the author)',
+            hintText: 'Add the missing details…',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, controller.text.trim()),
+            child: const Text('Reject'),
+          ),
+        ],
+      ),
+    );
+    if (reason == null || !mounted) return;
+    await _runAnnouncementAction(
+      () => _authed(
+        (t) => _api.rejectAnnouncement(
+          t,
+          _tournament.id,
+          announcement['id'].toString(),
+          reason.isEmpty ? 'Rejected by organiser' : reason,
+        ),
+      ),
+      success: 'Announcement rejected',
+    );
+  }
+
+  Future<void> _deleteAnnouncement(Map<String, dynamic> announcement) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Delete announcement?'),
+        content: Text(announcement['title']?.toString() ?? 'This cannot be undone.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    await _runAnnouncementAction(
+      () => _authed(
+        (t) => _api.deleteAnnouncement(
+          t,
+          _tournament.id,
+          announcement['id'].toString(),
+        ),
+      ),
+      success: 'Announcement deleted',
+    );
+  }
+
+  /* ---------------------------------------------------------- members tab */
+
+  Widget _membersTab(ColorScheme scheme) {
+    final token = _token;
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
+      children: [
+        Row(
+          children: [
+            const Expanded(child: SectionHeader(title: 'Members & officials')),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: AppColors.red,
+                foregroundColor: Colors.white,
+                minimumSize: const Size(0, 38),
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+              ),
+              onPressed: token == null
+                  ? null
+                  : () async {
+                      await Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => TournamentMembersScreen(
+                            tournamentId: _tournament.id,
+                            tournamentName: _tournament.name,
+                            api: _api,
+                            token: token,
+                          ),
+                        ),
+                      );
+                      if (mounted) _refreshCollab();
+                    },
+              icon: const Icon(Icons.manage_accounts_rounded, size: 16),
+              label: const Text('Manage members', style: TextStyle(fontSize: 11.5)),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        if (_members.isEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 30),
+            child: Text(
+              'No members loaded yet. Open member management to invite co-organisers, scorers and captains.',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+            ),
+          )
+        else
+          for (final member in _members)
+            Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainer,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      member['name']?.toString().isNotEmpty == true
+                          ? member['name'].toString()
+                          : member['username']?.toString() ?? 'Member',
+                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  Pill(
+                    text: roleLabel(member['role']?.toString() ?? 'viewer').toUpperCase(),
+                    color: AppColors.teal,
+                  ),
+                ],
+              ),
+            ),
+        if (_invitations.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          const SectionHeader(title: 'Pending invitations'),
+          for (final invite in _invitations)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 3),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '${invite['invitedUserName']?.toString().isNotEmpty == true ? invite['invitedUserName'] : invite['phoneMasked'] ?? 'Invited user'} · ${roleLabel(invite['role']?.toString() ?? '')}',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                  Pill(
+                    text: (invite['status']?.toString() ?? 'pending').toUpperCase(),
+                    color: invite['status'] == 'pending' ? AppColors.teal : AppColors.grey,
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ],
+    );
+  }
+
+  /* ----------------------------------------------------- registrations tab */
+
+  Widget _registrationsTab(ColorScheme scheme) {
+    return RefreshIndicator(
+      onRefresh: _refreshCollab,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
+        children: [
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: scheme.surfaceContainer,
+              borderRadius: BorderRadius.circular(16),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _tournament.name,
+                        style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+                      ),
+                    ),
+                    Pill(
+                      text: _tournament.state.toUpperCase(),
+                      color: _tournament.isDraft ? AppColors.grey : AppColors.green,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '${_tournament.registrationOpen ? 'Registration is open · ${_tournament.approvedCount} approved' : 'Registration is ${_tournament.registrationState}'}'
+                  '${_tournament.registrationClosesAt == null ? '' : '\nLast date: ${formatLastDate(_tournament.registrationClosesAt!)}'}',
+                  style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    if (_tournament.isDraft)
+                      FilledButton(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: AppColors.red,
+                          foregroundColor: Colors.white,
+                          minimumSize: const Size(0, 38),
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                        ),
+                        onPressed: _collabBusy ? null : _publishTournament,
+                        child: const Text('Publish tournament', style: TextStyle(fontSize: 11.5)),
+                      ),
+                    if ((_tournament.isPublished || _tournament.isInProgress) &&
+                        !_tournament.registrationOpen)
+                      FilledButton(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: AppColors.teal,
+                          foregroundColor: Colors.white,
+                          minimumSize: const Size(0, 38),
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                        ),
+                        onPressed: _collabBusy
+                            ? null
+                            : () => _setRegistrationOpen(true),
+                        child: const Text('Open registration', style: TextStyle(fontSize: 11.5)),
+                      ),
+                    if (_tournament.registrationOpen)
+                      OutlinedButton(
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(0, 38),
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                        ),
+                        onPressed: _collabBusy
+                            ? null
+                            : () => _setRegistrationOpen(false),
+                        child: const Text('Close registration', style: TextStyle(fontSize: 11.5)),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          const SectionHeader(title: 'Registration requests'),
+          const SizedBox(height: 6),
+          if (_registrations.isEmpty && !_registrationsLoaded)
+            const Padding(
+              padding: EdgeInsets.only(top: 30),
+              child: Center(child: CircularProgressIndicator()),
+            )
+          else if (_registrations.isEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 30),
+              child: Text(
+                'No team registrations yet. Share the tournament link so captains can register.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 12.5, color: scheme.onSurfaceVariant),
+              ),
+            )
+          else
+            for (final reg in _registrations) _registrationCard(scheme, reg),
+        ],
+      ),
+    );
+  }
+
+  Widget _registrationCard(ColorScheme scheme, Map<String, dynamic> reg) {
+    final status = reg['status']?.toString() ?? 'submitted';
+    final feeStatus = reg['feeStatus']?.toString() ?? 'unpaid';
+    final roster = (reg['roster'] as List?) ?? const [];
+    final team = reg['team'] is Map
+        ? Map<String, dynamic>.from(reg['team'] as Map)
+        : <String, dynamic>{};
+    final teamName =
+        team['name']?.toString() ?? reg['team_name']?.toString() ?? 'Team';
+    final note = reg['note']?.toString() ?? '';
+    final busy = _reviewing.contains(reg['id'].toString());
+    final pending = pendingPlayers(reg);
+    final waiting = status == 'waitlisted' && pending.isNotEmpty;
+    // A team is reviewed only after every player has registered.
+    final canApprove =
+        const ['submitted', 'waitlisted'].contains(status) && pending.isEmpty;
+    final waitlistNote = switch (status == 'waitlisted' ? reg['waitReason'] : null) {
+      'players' =>
+        '${roster.length - pending.length} of ${roster.length} players registered. The entry comes to you once everyone has joined.',
+      'full' => 'All players registered. Waiting for a free slot.',
+      _ => status == 'rejected' && reg['waitReason'] == 'deadline'
+          ? 'Closed on the last date because some players had not registered.'
+          : '',
+    };
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainer,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  teamName,
+                  style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+                ),
+              ),
+              Pill(
+                text: waiting ? 'WAITING FOR PLAYERS' : status.toUpperCase(),
+                color: status == 'approved'
+                    ? AppColors.green
+                    : status == 'rejected'
+                    ? AppColors.red
+                    : AppColors.teal,
+              ),
+            ],
+          ),
+          const SizedBox(height: 5),
+          Text(
+            'Fee: ${feeStatus.replaceAll('_', ' ')} · ${roster.length} player${roster.length == 1 ? '' : 's'}',
+            style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
+          ),
+          const SizedBox(height: 6),
+          if (roster.isNotEmpty)
+            Text(
+              roster
+                  .map((p) => p is Map ? (p['name']?.toString() ?? 'Player') : 'Player')
+                  .join(', '),
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12, height: 1.35),
+            ),
+          if (waitlistNote.isNotEmpty) ...[
+            const SizedBox(height: 5),
+            Text(
+              waitlistNote,
+              style: const TextStyle(fontSize: 11.5, color: AppColors.amber),
+            ),
+          ],
+          if (note.isNotEmpty) ...[
+            const SizedBox(height: 5),
+            Text(
+              'Note: $note',
+              style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
+            ),
+          ],
+          if (canApprove || waiting || status == 'approved' || status == 'submitted') ...[
+            const SizedBox(height: 10),
+            if (busy)
+              const Padding(
+                padding: EdgeInsets.only(bottom: 8),
+                child: LinearProgressIndicator(minHeight: 2),
+              ),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: [
+                if (canApprove)
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(0, 34),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      backgroundColor: AppColors.green,
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () => _reviewRegistration(reg, status: 'approved'),
+                    child: const Text('Approve', style: TextStyle(fontSize: 11)),
+                  ),
+                if (status == 'submitted')
+                  OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(0, 34),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () => _reviewRegistration(reg, status: 'waitlisted'),
+                    child: const Text('Waitlist', style: TextStyle(fontSize: 11)),
+                  ),
+                if (const ['submitted', 'waitlisted', 'approved'].contains(status))
+                  OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(0, 34),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                    ),
+                    onPressed: busy ? null : () => _rejectRegistration(reg),
+                    child: const Text('Reject', style: TextStyle(fontSize: 11)),
+                  ),
+                if (status == 'approved' && const ['paid', 'waived', 'not_required'].contains(feeStatus) == false)
+                  TextButton(
+                    onPressed: busy
+                        ? null
+                        : () => _reviewRegistration(reg, feeStatus: 'paid'),
+                    child: const Text('Mark fee paid', style: TextStyle(fontSize: 11.5)),
+                  ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Future<void> _reviewRegistration(
+    Map<String, dynamic> reg, {
+    String? status,
+    String? feeStatus,
+    String? note,
+  }) async {
+    final id = reg['id'].toString();
+    if (_token == null || !_reviewing.add(id)) return;
+    setState(() {});
+    try {
+      final updated = await _authed(
+        (t) => _api.reviewRegistration(
+          t,
+          _tournament.id,
+          id,
+          status: status,
+          feeStatus: feeStatus,
+          note: note,
+        ),
+      );
+      if (!mounted) return;
+      setState(() {
+        _reviewing.remove(id);
+        _reviewsDone += 1;
+        // Show the new status now; the rest refreshes behind it.
+        _registrations = [
+          for (final row in _registrations)
+            row['id'] == reg['id'] ? {...row, ...updated} : row,
+        ];
+      });
+      final label = status == null
+          ? 'Registration updated'
+          : 'Registration ${status == 'waitlisted' ? 'waitlisted' : status}';
+      _snack(label);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _reviewing.remove(id));
+      _snack(error is TournamentApiException ? error.message : 'Could not update registration.');
+    }
+    // One refresh after the last team, not one for every team.
+    if (_reviewing.isNotEmpty) return;
+    await _refreshCollab();
+    try {
+      final refreshed = await _authed((t) => _api.get(t, _tournament.id));
+      if (mounted) setState(() => _tournament = refreshed);
+    } catch (_) {}
+  }
+
+  Future<void> _rejectRegistration(Map<String, dynamic> reg) async {
+    final controller = TextEditingController();
+    final note = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Reject registration'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLines: 3,
+          decoration: const InputDecoration(
+            labelText: 'Note for the team (optional)',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, controller.text.trim()),
+            child: const Text('Reject'),
+          ),
+        ],
+      ),
+    );
+    if (note == null || !mounted) return;
+    await _reviewRegistration(
+      reg,
+      status: 'rejected',
+      note: note.isEmpty ? null : note,
     );
   }
 
@@ -1658,7 +3248,9 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
           const SizedBox(width: 8),
           for (var i = 1; i < labels.length; i++) ...[
             GestureDetector(
-              onTap: () => setState(() => _matchFilter = i),
+              // Tapping the active filter again shows everything.
+              onTap: () =>
+                  setState(() => _matchFilter = _matchFilter == i ? 0 : i),
               child: Container(
                 margin: const EdgeInsets.only(right: 8),
                 padding: const EdgeInsets.symmetric(
@@ -1729,5 +3321,5 @@ class _TabStrip extends SliverPersistentHeaderDelegate {
 
   @override
   bool shouldRebuild(covariant _TabStrip oldDelegate) =>
-      oldDelegate.height != height;
+      oldDelegate.height != height || oldDelegate.tabBar != tabBar;
 }

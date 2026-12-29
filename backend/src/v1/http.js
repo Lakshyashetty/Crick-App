@@ -161,3 +161,10 @@ export function validateInt(value, field, { min = -Infinity, max = Infinity, opt
   }
   return n;
 }
+
+/** An id made by the app for a new team or player. */
+export function clientId(value) {
+  const id = String(value || '');
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{15,63}$/.test(id)) throw ApiError.validation('id is not valid', { field: 'id' });
+  return id;
+}

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { many, one, pool, q } from '../db.js';
 
 /**
@@ -8,6 +9,7 @@ import { many, one, pool, q } from '../db.js';
 
 const USER_COLUMNS = {
   name: 'name',
+  email: 'email',
   username: 'username',
   bio: 'bio',
   city: 'city',
@@ -49,8 +51,71 @@ const TOURNAMENT_COLUMNS = {
   registrationState: 'registration_state',
   rulesVersion: 'rules_version',
   ownerUserId: 'owner_user_id',
+  matchTypes: 'match_types',
+  squadLockAt: 'squad_lock_at',
+  registrationClosesAt: 'registration_closes_at',
 };
-const TOURNAMENT_JSON = new Set(['rounds', 'groups', 'heroes', 'sponsors']);
+const TOURNAMENT_JSON = new Set(['rounds', 'groups', 'heroes', 'sponsors', 'matchTypes']);
+
+/** Saves a squad in the given order with a single query. */
+const insertRoster = (client, registrationId, playerIds) =>
+  client.query(
+    `INSERT INTO registration_roster (registration_id, player_id, batting_order)
+     SELECT $1, id, n FROM unnest($2::text[]) WITH ORDINALITY AS squad(id, n)
+     ON CONFLICT DO NOTHING`,
+    [registrationId, playerIds],
+  );
+
+/**
+ * Joins a squad player to an account inside the caller's transaction. One
+ * account holds one player per team and one player belongs to one account.
+ */
+async function linkPlayer(
+  client,
+  { teamId, playerId, userId, membershipId, role = 'player', invitedBy = null, timestamp },
+) {
+  const player = await client.query('SELECT id FROM players WHERE id = $1 AND team_id = $2 FOR UPDATE', [
+    playerId,
+    teamId,
+  ]);
+  if (!player.rowCount) return { error: 'PLAYER_NOT_FOUND' };
+  const holder = await client.query(
+    `SELECT * FROM team_memberships WHERE player_id = $1 AND state = 'active' AND user_id IS NOT NULL LIMIT 1`,
+    [playerId],
+  );
+  if (holder.rowCount) {
+    const membership = holder.rows[0];
+    if (membership.team_id === teamId) {
+      return membership.user_id === userId
+        ? { membership, alreadyMember: true }
+        : { error: 'PLAYER_ALREADY_LINKED' };
+    }
+    // The player has moved to another team since; the old link no longer counts.
+    await client.query('UPDATE team_memberships SET player_id = NULL, updated_at = $2 WHERE id = $1', [
+      membership.id,
+      timestamp,
+    ]);
+  }
+  const mine = await client.query(
+    `SELECT * FROM team_memberships WHERE team_id = $1 AND user_id = $2 AND state = 'active' LIMIT 1 FOR UPDATE`,
+    [teamId, userId],
+  );
+  if (mine.rowCount) {
+    if (mine.rows[0].player_id) return { error: 'ACCOUNT_ALREADY_LINKED', membership: mine.rows[0] };
+    const updated = await client.query(
+      'UPDATE team_memberships SET player_id = $2, updated_at = $3 WHERE id = $1 RETURNING *',
+      [mine.rows[0].id, playerId, timestamp],
+    );
+    return { membership: updated.rows[0], alreadyMember: true };
+  }
+  const created = await client.query(
+    `INSERT INTO team_memberships
+       (id, team_id, user_id, player_id, role, state, invited_by, created_at, updated_at)
+     VALUES ($1,$2,$3,$4,$5,'active',$6,$7,$7) RETURNING *`,
+    [membershipId, teamId, userId, playerId, role, invitedBy ?? null, timestamp],
+  );
+  return { membership: created.rows[0], alreadyMember: false };
+}
 
 async function updateAllowlisted(table, id, fields, columnMap, jsonColumns = new Set()) {
   const sets = [];
@@ -114,7 +179,57 @@ export function createPgStore() {
         [row.id, row.name, row.team_id ?? null, row.role || 'batter', row.created_at],
       ),
 
+    updatePlayer: (id, fields) =>
+      one(
+        `UPDATE players SET name = COALESCE($2, name), role = COALESCE($3, role)
+          WHERE id = $1 RETURNING id, name, role, team_id, created_at`,
+        [id, fields.name ?? null, fields.role ?? null],
+      ),
+    /** Someone who has played is kept without a team, so old scorecards stay complete. */
+    async removePlayerFromTeam(teamId, playerId, timestamp) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query(
+          `UPDATE team_memberships
+              SET state = CASE WHEN role = 'player' THEN 'removed' ELSE state END,
+                  left_at = CASE WHEN role = 'player' THEN $3::bigint ELSE left_at END,
+                  player_id = NULL, updated_at = $3
+            WHERE team_id = $1 AND player_id = $2 AND state = 'active'`,
+          [teamId, playerId, timestamp],
+        );
+        const played = await client.query(
+          `SELECT 1 WHERE EXISTS (SELECT 1 FROM match_players WHERE player_id = $1)
+              OR EXISTS (SELECT 1 FROM registration_roster WHERE player_id = $1)
+              OR EXISTS (SELECT 1 FROM ball_events
+                          WHERE $1 IN (batter_id, non_striker_id, bowler_id, dismissed_player_id))`,
+          [playerId],
+        );
+        await client.query(
+          played.rowCount
+            ? 'UPDATE players SET team_id = NULL WHERE id = $1'
+            : 'DELETE FROM players WHERE id = $1',
+          [playerId],
+        );
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+
     /* ------------------------------------------------------------- teams */
+    teamInUse: async (id) =>
+      Boolean(
+        await one(
+          `SELECT 1 AS used WHERE EXISTS (SELECT 1 FROM matches WHERE team_a_id = $1 OR team_b_id = $1)
+              OR EXISTS (SELECT 1 FROM tournament_registrations
+                          WHERE team_id = $1 AND status IN ('submitted', 'approved', 'waitlisted'))`,
+          [id],
+        ),
+      ),
     listTeams: () => many('SELECT * FROM teams ORDER BY created_at DESC'),
     listTeamsByOwner: (userId) =>
       many('SELECT * FROM teams WHERE owner_user_id = $1 ORDER BY created_at DESC', [userId]),
@@ -205,6 +320,351 @@ export function createPgStore() {
       return rows.rowCount > 0;
     },
 
+    /* ------------------------------ Phase 12: tournament collaboration */
+    findActiveTournamentMember: (tournamentId, userId) =>
+      one(
+        `SELECT * FROM tournament_members
+          WHERE tournament_id = $1 AND user_id = $2 AND status = 'active' LIMIT 1`,
+        [tournamentId, userId],
+      ),
+    getTournamentMember: (id) => one('SELECT * FROM tournament_members WHERE id = $1', [id]),
+    listTournamentMembers: (tournamentId) =>
+      many(
+        `SELECT m.*, u.name AS user_name, u.username AS user_username, u.avatar_url AS user_avatar,
+                t.name AS team_name, t.short_name AS team_short_name
+           FROM tournament_members m
+           LEFT JOIN users u ON u.id = m.user_id
+           LEFT JOIN teams t ON t.id = m.team_id
+          WHERE m.tournament_id = $1 AND m.status <> 'removed'
+          ORDER BY m.created_at ASC`,
+        [tournamentId],
+      ),
+    listUserTournamentMemberTournamentIds: (userId) =>
+      many(
+        `SELECT tournament_id FROM tournament_members
+          WHERE user_id = $1 AND status = 'active'`,
+        [userId],
+      ),
+    insertTournamentMember: (row) =>
+      one(
+        `INSERT INTO tournament_members
+           (id, tournament_id, user_id, role, status, team_id, invited_by, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+         ON CONFLICT DO NOTHING
+         RETURNING *`,
+        [
+          row.id,
+          row.tournament_id,
+          row.user_id ?? null,
+          row.role || 'viewer',
+          row.status || 'active',
+          row.team_id ?? null,
+          row.invited_by ?? null,
+          row.created_at,
+          row.updated_at ?? row.created_at,
+        ],
+      ),
+    updateTournamentMember: (id, fields) => {
+      const map = {
+        role: 'role',
+        status: 'status',
+        team_id: 'team_id',
+        updated_at: 'updated_at',
+      };
+      const sets = [];
+      const params = [];
+      for (const [key, value] of Object.entries(fields || {})) {
+        if (!map[key] || value === undefined) continue;
+        params.push(value);
+        sets.push(`${map[key]} = $${params.length}`);
+      }
+      if (!sets.length) return one('SELECT * FROM tournament_members WHERE id = $1', [id]);
+      params.push(id);
+      return one(
+        `UPDATE tournament_members SET ${sets.join(', ')} WHERE id = $${params.length} RETURNING *`,
+        params,
+      );
+    },
+    listTournamentMemberPermissions: (memberIds) =>
+      memberIds?.length
+        ? many(
+            `SELECT * FROM tournament_permissions
+              WHERE tournament_member_id = ANY($1::text[]) AND granted = TRUE`,
+            [memberIds],
+          )
+        : [],
+    replaceTournamentMemberPermissions: async (memberId, keys = [], timestamp) => {
+      const unique = [...new Set((keys || []).map((k) => String(k)))];
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query('DELETE FROM tournament_permissions WHERE tournament_member_id = $1', [memberId]);
+        for (const key of unique) {
+          await client.query(
+            `INSERT INTO tournament_permissions
+               (id, tournament_member_id, permission_key, granted, updated_at)
+             VALUES ($1,$2,$3,TRUE,$4)`,
+            [`tperm_${randomBytes(10).toString('hex')}`, memberId, key, timestamp],
+          );
+        }
+        await client.query('COMMIT');
+        return unique;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+    createTournamentInvitation: (row) =>
+      one(
+        `INSERT INTO tournament_invitations
+           (id, tournament_id, invited_user_id, phone_e164, role, team_id, permissions,
+            token_hash, invited_by, expires_at, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11) RETURNING *`,
+        [
+          row.id,
+          row.tournament_id,
+          row.invited_user_id ?? null,
+          row.phone_e164 ?? null,
+          row.role,
+          row.team_id ?? null,
+          JSON.stringify(row.permissions || []),
+          row.token_hash,
+          row.invited_by ?? null,
+          row.expires_at,
+          row.created_at,
+        ],
+      ),
+    findTournamentInvitationByTokenHash: (hash) =>
+      one('SELECT * FROM tournament_invitations WHERE token_hash = $1', [hash]),
+    getTournamentInvitation: (id) =>
+      one('SELECT * FROM tournament_invitations WHERE id = $1', [id]),
+    listTournamentInvitations: (tournamentId) =>
+      many(
+        `SELECT i.*, u.name AS invited_user_name, u.username AS invited_user_username
+           FROM tournament_invitations i
+           LEFT JOIN users u ON u.id = i.invited_user_id
+          WHERE i.tournament_id = $1
+          ORDER BY i.created_at DESC LIMIT 200`,
+        [tournamentId],
+      ),
+    revokeTournamentInvitation: async (id, tournamentId, timestamp) => {
+      const res = await q(
+        `UPDATE tournament_invitations SET revoked_at = $3
+          WHERE id = $1 AND tournament_id = $2 AND revoked_at IS NULL AND accepted_at IS NULL
+          RETURNING id`,
+        [id, tournamentId, timestamp],
+      );
+      return res.rowCount > 0;
+    },
+    acceptTournamentInvitation: async (invitationId, { memberId, userId, timestamp }) => {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const invitation = await client.query(
+          `UPDATE tournament_invitations SET accepted_by = $2, accepted_at = $3
+            WHERE id = $1 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > $3
+            RETURNING *`,
+          [invitationId, userId, timestamp],
+        );
+        if (!invitation.rowCount) {
+          await client.query('ROLLBACK');
+          return null;
+        }
+        const inv = invitation.rows[0];
+        const existing = await client.query(
+          `SELECT * FROM tournament_members
+            WHERE tournament_id = $1 AND user_id = $2 AND status = 'active' LIMIT 1`,
+          [inv.tournament_id, userId],
+        );
+        if (existing.rowCount) {
+          await client.query('COMMIT');
+          return { invitation: inv, membership: existing.rows[0], alreadyMember: true };
+        }
+        const membership = await client.query(
+          `INSERT INTO tournament_members
+             (id, tournament_id, user_id, role, status, team_id, invited_by, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,'active',$5,$6,$7,$7) RETURNING *`,
+          [memberId, inv.tournament_id, userId, inv.role, inv.team_id ?? null, inv.invited_by ?? null, timestamp],
+        );
+        const permissions = Array.isArray(inv.permissions) ? inv.permissions : [];
+        for (const key of [...new Set(permissions.map((p) => String(p)))]) {
+          await client.query(
+            `INSERT INTO tournament_permissions
+               (id, tournament_member_id, permission_key, granted, updated_at)
+             VALUES ($1,$2,$3,TRUE,$4)`,
+            [`tperm_${randomBytes(10).toString('hex')}`, memberId, key, timestamp],
+          );
+        }
+        await client.query('COMMIT');
+        return { invitation: inv, membership: membership.rows[0], alreadyMember: false };
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+    createTournamentAnnouncement: (row) =>
+      one(
+        `INSERT INTO tournament_announcements
+           (id, tournament_id, title, message, category, status, pinned, image_url,
+            attachment_url, scheduled_at, created_by, approved_by, published_at,
+            rejection_reason, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15) RETURNING *`,
+        [
+          row.id,
+          row.tournament_id,
+          row.title,
+          row.message,
+          row.category || 'general',
+          row.status || 'draft',
+          Boolean(row.pinned),
+          row.image_url || '',
+          row.attachment_url || '',
+          row.scheduled_at ?? null,
+          row.created_by ?? null,
+          row.approved_by ?? null,
+          row.published_at ?? null,
+          row.rejection_reason || '',
+          row.created_at,
+        ],
+      ),
+    getTournamentAnnouncement: (id) =>
+      one('SELECT * FROM tournament_announcements WHERE id = $1', [id]),
+    listTournamentAnnouncements: (tournamentId) =>
+      many(
+        `SELECT a.*, u.name AS creator_name, u.username AS creator_username,
+                ab.name AS approver_name
+           FROM tournament_announcements a
+           LEFT JOIN users u ON u.id = a.created_by
+           LEFT JOIN users ab ON ab.id = a.approved_by
+          WHERE a.tournament_id = $1
+          ORDER BY a.pinned DESC, COALESCE(a.published_at, a.created_at) DESC, a.created_at DESC`,
+        [tournamentId],
+      ),
+    updateTournamentAnnouncement: (id, fields) => {
+      const map = {
+        title: 'title',
+        message: 'message',
+        category: 'category',
+        status: 'status',
+        pinned: 'pinned',
+        image_url: 'image_url',
+        attachment_url: 'attachment_url',
+        scheduled_at: 'scheduled_at',
+        approved_by: 'approved_by',
+        published_at: 'published_at',
+        rejection_reason: 'rejection_reason',
+        updated_at: 'updated_at',
+      };
+      const sets = [];
+      const params = [];
+      for (const [key, value] of Object.entries(fields || {})) {
+        if (!map[key] || value === undefined) continue;
+        params.push(value);
+        sets.push(`${map[key]} = $${params.length}`);
+      }
+      if (!sets.length) return one('SELECT * FROM tournament_announcements WHERE id = $1', [id]);
+      params.push(id);
+      return one(
+        `UPDATE tournament_announcements SET ${sets.join(', ')} WHERE id = $${params.length} RETURNING *`,
+        params,
+      );
+    },
+    deleteTournamentAnnouncement: async (id) => {
+      const res = await q('DELETE FROM tournament_announcements WHERE id = $1 RETURNING id', [id]);
+      return res.rowCount > 0;
+    },
+    insertAnnouncementApproval: (row) =>
+      one(
+        `INSERT INTO announcement_approvals
+           (id, announcement_id, reviewer_id, decision, rejection_reason, reviewed_at)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+        [
+          row.id,
+          row.announcement_id,
+          row.reviewer_id ?? null,
+          row.decision,
+          row.rejection_reason || '',
+          row.reviewed_at,
+        ],
+      ),
+    listAnnouncementApprovals: (announcementId) =>
+      many(
+        `SELECT * FROM announcement_approvals
+          WHERE announcement_id = $1 ORDER BY reviewed_at DESC LIMIT 50`,
+        [announcementId],
+      ),
+    // One statement: the whole squad changes or nothing does.
+    replaceRegistrationRoster: async (registrationId, playerIds = [], timestamp) => {
+      await q(
+        `WITH squad AS (
+           SELECT id, n FROM unnest($2::text[]) WITH ORDINALITY AS t(id, n)
+         ), gone AS (
+           DELETE FROM registration_roster
+            WHERE registration_id = $1 AND player_id <> ALL($2::text[])
+         ), kept AS (
+           INSERT INTO registration_roster (registration_id, player_id, batting_order)
+           SELECT $1, id, n FROM squad
+           ON CONFLICT (registration_id, player_id) DO UPDATE SET batting_order = EXCLUDED.batting_order
+         )
+         UPDATE tournament_registrations SET updated_at = $3 WHERE id = $1`,
+        [registrationId, playerIds, timestamp],
+      );
+      return true;
+    },
+    listApprovedRegistrations: (tournamentId) =>
+      many(
+        `SELECT r.*, t.name AS team_name, t.short_name AS team_short_name, t.color AS team_color
+           FROM tournament_registrations r
+           LEFT JOIN teams t ON t.id = r.team_id
+          WHERE r.tournament_id = $1 AND r.status = 'approved'
+          ORDER BY r.created_at ASC`,
+        [tournamentId],
+      ),
+    listRegistrationsForTeams: (tournamentId, teamIds = []) =>
+      teamIds?.length
+        ? many(
+            `SELECT r.*, t.name AS team_name, t.short_name AS team_short_name
+               FROM tournament_registrations r
+               LEFT JOIN teams t ON t.id = r.team_id
+              WHERE r.tournament_id = $1 AND r.team_id = ANY($2::text[])
+              ORDER BY r.created_at DESC`,
+            [tournamentId, teamIds],
+          )
+        : [],
+
+    /* ----------------------------------------------------------- grounds */
+    /** Null when the city already has this ground. */
+    insertGround: (row) =>
+      one(
+        `INSERT INTO grounds
+           (id, name, name_key, city, city_key, pitch, source, lat, lng, created_by, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+         ON CONFLICT (city_key, name_key) DO NOTHING RETURNING *`,
+        [
+          row.id, row.name, row.name_key, row.city, row.city_key, row.pitch || '',
+          row.source || 'user', row.lat ?? null, row.lng ?? null, row.created_by ?? null, row.created_at,
+        ],
+      ),
+    findGround: (cityKey, nameKey) =>
+      one('SELECT * FROM grounds WHERE city_key = $1 AND name_key = $2', [cityKey, nameKey]),
+    /** Without words: the city's grounds. With words: every city, this one first. */
+    searchGrounds: ({ cityKey = '', words = [], limit = 60 }) =>
+      many(
+        `SELECT g.*, (SELECT COUNT(*)::int FROM matches m
+                       WHERE lower(m.venue) IN (lower(g.name), lower(g.name || ', ' || g.city))) AS match_count
+           FROM grounds g
+          WHERE NOT g.hidden
+            AND g.name_key LIKE ALL($2::text[])
+            AND ($1 = '' OR g.city_key = $1 OR cardinality($2::text[]) > 0)
+          ORDER BY (g.city_key = $1) DESC, match_count DESC, g.name ASC
+          LIMIT $3`,
+        [cityKey, words.map((word) => `%${word}%`), limit],
+      ),
+
     /* ----------------------------------------------------------- matches */
     getMatch: (id) => one('SELECT * FROM matches WHERE id = $1', [id]),
 
@@ -236,6 +696,31 @@ export function createPgStore() {
           return false;
         }
         await client.query(SESSION_INSERT, sessionParams(newRow));
+        await client.query('COMMIT');
+        return true;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+    /** The answer with session [lostId] never arrived: puts [newRow] in its place. */
+    async replaceLostSession(oldId, lostId, newRow, timestamp) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const lost = await client.query(
+          `UPDATE auth_sessions SET revoked_at = $2, revoked_reason = 'superseded'
+            WHERE id = $1 AND revoked_at IS NULL RETURNING id`,
+          [lostId, timestamp],
+        );
+        if (!lost.rowCount) {
+          await client.query('ROLLBACK');
+          return false;
+        }
+        await client.query(SESSION_INSERT, sessionParams(newRow));
+        await client.query('UPDATE auth_sessions SET replaced_by = $2 WHERE id = $1', [oldId, newRow.id]);
         await client.query('COMMIT');
         return true;
       } catch (err) {
@@ -369,6 +854,11 @@ export function createPgStore() {
       );
       return Number(row?.n || 0);
     },
+    findOldestOtpChallengeByPhoneSince: (phone, since) =>
+      one(
+        'SELECT * FROM otp_challenges WHERE phone_e164 = $1 AND created_at >= $2 ORDER BY created_at ASC LIMIT 1',
+        [phone, since],
+      ),
     findLatestOtpChallengeByPhone: (phone) =>
       one('SELECT * FROM otp_challenges WHERE phone_e164 = $1 ORDER BY created_at DESC LIMIT 1', [
         phone,
@@ -515,7 +1005,9 @@ export function createPgStore() {
       );
       return res.rowCount;
     },
-    claimDueJobs: ({ workerId, timestamp, leaseMs = 60_000, limit = 10, categories = null }) =>
+    // ids: only these jobs (an OTP request sends its own code and no other).
+    // exclude: categories a general drain must leave alone.
+    claimDueJobs: ({ workerId, timestamp, leaseMs = 60_000, limit = 10, categories = null, ids = null, exclude = null }) =>
       many(
         `UPDATE whatsapp_jobs AS j
             SET status = 'claimed', locked_by = $1, locked_at = $2, lease_until = $3,
@@ -524,12 +1016,14 @@ export function createPgStore() {
             SELECT id FROM whatsapp_jobs
              WHERE status = 'queued' AND available_at <= $2
                AND ($4::text[] IS NULL OR category = ANY($4::text[]))
+               AND ($6::text[] IS NULL OR id = ANY($6::text[]))
+               AND ($7::text[] IS NULL OR NOT (category = ANY($7::text[])))
              ORDER BY priority ASC, available_at ASC
              FOR UPDATE SKIP LOCKED
              LIMIT $5
           )
           RETURNING j.*`,
-        [workerId, timestamp, timestamp + leaseMs, categories, limit],
+        [workerId, timestamp, timestamp + leaseMs, categories, limit, ids, exclude],
       ),
     markJobAccepted: (id, { providerMessageId, providerAccountId = null, timestamp }) =>
       one(
@@ -839,8 +1333,9 @@ export function createPgStore() {
     createTeamInvitation: (row) =>
       one(
         `INSERT INTO team_invitations
-           (id, team_id, phone_e164, role, token_hash, invited_by, expires_at, created_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+           (id, team_id, phone_e164, role, token_hash, invited_by, expires_at, created_at,
+            player_id, registration_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
         [
           row.id,
           row.team_id,
@@ -850,15 +1345,36 @@ export function createPgStore() {
           row.invited_by ?? null,
           row.expires_at,
           row.created_at,
+          row.player_id ?? null,
+          row.registration_id ?? null,
         ],
       ),
     findInvitationByTokenHash: (hash) =>
       one('SELECT * FROM team_invitations WHERE token_hash = $1', [hash]),
     getTeamInvitation: (id) => one('SELECT * FROM team_invitations WHERE id = $1', [id]),
     listTeamInvitations: (teamId) =>
-      many('SELECT * FROM team_invitations WHERE team_id = $1 ORDER BY created_at DESC LIMIT 100', [
-        teamId,
-      ]),
+      many(
+        `SELECT * FROM team_invitations
+          WHERE team_id = $1 AND player_id IS NULL ORDER BY created_at DESC LIMIT 100`,
+        [teamId],
+      ),
+    /** The newest usable personal link of each given player. */
+    listPlayerInvitations: (registrationId, playerIds, validUntil) =>
+      many(
+        `SELECT DISTINCT ON (player_id) * FROM team_invitations
+          WHERE registration_id = $1 AND player_id = ANY($2::text[])
+            AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > $3
+          ORDER BY player_id, created_at DESC`,
+        [registrationId, playerIds, validUntil],
+      ),
+    /** Closes the open team links of one squad player; links of an entry stay. */
+    revokePlayerInvitations: (teamId, playerId, timestamp) =>
+      q(
+        `UPDATE team_invitations SET revoked_at = $3
+          WHERE team_id = $1 AND player_id = $2 AND registration_id IS NULL
+            AND accepted_at IS NULL AND revoked_at IS NULL`,
+        [teamId, playerId, timestamp],
+      ),
     async revokeTeamInvitation(id, teamId, timestamp) {
       const res = await q(
         `UPDATE team_invitations SET revoked_at = $3
@@ -883,6 +1399,19 @@ export function createPgStore() {
           return null;
         }
         const inv = invitation.rows[0];
+        if (inv.player_id) {
+          const linked = await linkPlayer(client, {
+            teamId: inv.team_id,
+            playerId: inv.player_id,
+            userId,
+            membershipId,
+            role: inv.role,
+            invitedBy: inv.invited_by,
+            timestamp,
+          });
+          await client.query(linked.error ? 'ROLLBACK' : 'COMMIT');
+          return linked.error ? linked : { invitation: inv, ...linked };
+        }
         const existing = await client.query(
           `SELECT * FROM team_memberships WHERE team_id = $1 AND user_id = $2 AND state = 'active' LIMIT 1`,
           [inv.team_id, userId],
@@ -907,6 +1436,57 @@ export function createPgStore() {
       }
     },
 
+    async linkTeamPlayer(link) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const linked = await linkPlayer(client, link);
+        await client.query(linked.error ? 'ROLLBACK' : 'COMMIT');
+        return linked;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+    /** Open entries that have this player in the squad. */
+    listActiveRegistrationsOfPlayer: (playerId) =>
+      many(
+        `SELECT r.*, t.name AS tournament_name
+           FROM registration_roster rr
+           JOIN tournament_registrations r ON r.id = rr.registration_id
+           JOIN tournaments t ON t.id = r.tournament_id
+          WHERE rr.player_id = $1 AND r.status IN ('submitted', 'approved', 'waitlisted')
+            AND t.state IN ('draft', 'published', 'in_progress')`,
+        [playerId],
+      ),
+    /** Which of these accounts are in the squad of another team in the tournament. */
+    listPlayersInOtherTeams: (tournamentId, teamId, userIds) =>
+      many(
+        `SELECT DISTINCT ON (m.user_id) m.user_id, u.name, t.name AS team_name
+           FROM tournament_registrations r
+           JOIN registration_roster rr ON rr.registration_id = r.id
+           JOIN players p ON p.id = rr.player_id
+           JOIN team_memberships m
+             ON m.player_id = p.id AND m.team_id = p.team_id AND m.state = 'active'
+           JOIN users u ON u.id = m.user_id
+           JOIN teams t ON t.id = r.team_id
+          WHERE r.tournament_id = $1 AND r.team_id <> $2
+            AND r.status IN ('submitted', 'approved', 'waitlisted')
+            AND m.user_id = ANY($3::text[])`,
+        [tournamentId, teamId, userIds],
+      ),
+    listPlayerLinks: (teamId, playerIds) =>
+      playerIds?.length
+        ? many(
+            `SELECT player_id, user_id FROM team_memberships
+              WHERE team_id = $1 AND player_id = ANY($2::text[])
+                AND state = 'active' AND user_id IS NOT NULL`,
+            [teamId, playerIds],
+          )
+        : [],
+
     /* ------------------------------------------- Phase 5: registrations */
     getPlayersByIds: (ids) =>
       ids?.length
@@ -929,8 +1509,9 @@ export function createPgStore() {
         }
         const inserted = await client.query(
           `INSERT INTO tournament_registrations
-             (id, tournament_id, team_id, submitted_by, status, fee_status, note, created_at, updated_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8) RETURNING *`,
+             (id, tournament_id, team_id, submitted_by, status, fee_status, note, created_at, updated_at,
+              players_required, wait_reason, completed_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$9,$10,$11) RETURNING *`,
           [
             row.id,
             row.tournament_id,
@@ -940,15 +1521,12 @@ export function createPgStore() {
             row.fee_status || 'unpaid',
             row.note || '',
             row.created_at,
+            Boolean(row.players_required),
+            row.wait_reason || '',
+            row.completed_at ?? null,
           ],
         );
-        for (let i = 0; i < playerIds.length; i += 1) {
-          await client.query(
-            `INSERT INTO registration_roster (registration_id, player_id, batting_order)
-             VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
-            [row.id, playerIds[i], i + 1],
-          );
-        }
+        await insertRoster(client, row.id, playerIds);
         await client.query('COMMIT');
         return inserted.rows[0];
       } catch (err) {
@@ -978,9 +1556,13 @@ export function createPgStore() {
       ),
     listRegistrationRoster: (registrationId) =>
       many(
-        `SELECT rr.player_id, rr.batting_order, p.name, p.role
+        `SELECT rr.player_id, rr.batting_order, p.name, p.role,
+                u.id AS linked_user_id, u.username AS linked_username
            FROM registration_roster rr
            JOIN players p ON p.id = rr.player_id
+           LEFT JOIN team_memberships m
+             ON m.player_id = p.id AND m.team_id = p.team_id AND m.state = 'active'
+           LEFT JOIN users u ON u.id = m.user_id
           WHERE rr.registration_id = $1
           ORDER BY rr.batting_order ASC, p.name ASC`,
         [registrationId],
@@ -992,9 +1574,79 @@ export function createPgStore() {
       );
       return Number(row?.n || 0);
     },
+    countSubmittedRegistrations: async (tournamentId) => {
+      const row = await one(
+        `SELECT COUNT(*)::int AS n FROM tournament_registrations WHERE tournament_id = $1 AND status = 'submitted'`,
+        [tournamentId],
+      );
+      return Number(row?.n || 0);
+    },
+    /* Waiting list. Every move is conditional on the state it was read in. */
+    moveRegistration: (
+      id,
+      { fromStatus, fromReason, status, waitReason, completedAt = null, timestamp },
+    ) =>
+      one(
+        `UPDATE tournament_registrations
+            SET status = $4, wait_reason = $5, completed_at = $6, updated_at = $7
+          WHERE id = $1 AND status = $2 AND wait_reason = $3 RETURNING *`,
+        [id, fromStatus, fromReason, status, waitReason, completedAt, timestamp],
+      ),
+    listFullWaitlist: (tournamentId) =>
+      many(
+        `SELECT * FROM tournament_registrations
+          WHERE tournament_id = $1 AND status = 'waitlisted' AND wait_reason = 'full'
+          ORDER BY completed_at ASC, id ASC`,
+        [tournamentId],
+      ),
+    listTournamentsWithFullWaitlist: async () => {
+      const rows = await many(
+        `SELECT DISTINCT tournament_id FROM tournament_registrations
+          WHERE status = 'waitlisted' AND wait_reason = 'full'`,
+        [],
+      );
+      return rows.map((r) => r.tournament_id);
+    },
+    listOpenPlayerRegistrations: (teamId) =>
+      many(
+        `SELECT * FROM tournament_registrations
+          WHERE team_id = $1 AND players_required AND status IN ('submitted', 'waitlisted')`,
+        [teamId],
+      ),
+    listWaitingWithDeadline: (before) =>
+      many(
+        `SELECT r.* FROM tournament_registrations r
+           JOIN tournaments t ON t.id = r.tournament_id
+          WHERE r.status = 'waitlisted' AND r.wait_reason = 'players'
+            AND t.registration_closes_at IS NOT NULL AND t.registration_closes_at <= $1
+            AND t.state IN ('published', 'in_progress')`,
+        [before],
+      ),
+    listReadyWaitingRegistrations: () =>
+      many(
+        `SELECT r.* FROM tournament_registrations r
+          WHERE r.status = 'waitlisted' AND r.wait_reason = 'players'
+            AND NOT EXISTS (
+              SELECT 1 FROM registration_roster rr
+                JOIN players p ON p.id = rr.player_id
+                LEFT JOIN team_memberships m
+                  ON m.player_id = p.id AND m.team_id = p.team_id
+                 AND m.state = 'active' AND m.user_id IS NOT NULL
+               WHERE rr.registration_id = r.id AND m.id IS NULL)`,
+        [],
+      ),
+    closeDueRegistrations: async (timestamp) => {
+      const res = await q(
+        `UPDATE tournaments SET registration_state = 'closed'
+          WHERE registration_state = 'open' AND registration_closes_at IS NOT NULL
+            AND registration_closes_at <= $1`,
+        [timestamp],
+      );
+      return res.rowCount;
+    },
     setRegistrationStatus: (
       id,
-      { status, feeStatus = null, note = null, reviewedBy = null, timestamp },
+      { status, feeStatus = null, note = null, reviewedBy = null, waitReason = null, timestamp },
     ) =>
       one(
         `UPDATE tournament_registrations
@@ -1003,9 +1655,10 @@ export function createPgStore() {
                 note = COALESCE($4, note),
                 reviewed_by = COALESCE($5, reviewed_by),
                 reviewed_at = CASE WHEN $5 IS NULL THEN reviewed_at ELSE $6 END,
+                wait_reason = COALESCE($7, wait_reason),
                 updated_at = $6
           WHERE id = $1 RETURNING *`,
-        [id, status, feeStatus, note, reviewedBy, timestamp],
+        [id, status, feeStatus, note, reviewedBy, timestamp, waitReason],
       ),
     async approveTournamentRegistration(tournamentId, registrationId, { reviewerId, timestamp }) {
       const client = await pool.connect();
@@ -1033,6 +1686,22 @@ export function createPgStore() {
           await client.query('ROLLBACK');
           return { error: 'NOT_REVIEWABLE', registration: current };
         }
+        if (current.players_required) {
+          const missing = await client.query(
+            `SELECT p.id AS player_id, p.name FROM registration_roster rr
+               JOIN players p ON p.id = rr.player_id
+               LEFT JOIN team_memberships m
+                 ON m.player_id = p.id AND m.team_id = p.team_id
+                AND m.state = 'active' AND m.user_id IS NOT NULL
+              WHERE rr.registration_id = $1 AND m.id IS NULL
+              ORDER BY rr.batting_order ASC`,
+            [registrationId],
+          );
+          if (missing.rowCount) {
+            await client.query('ROLLBACK');
+            return { error: 'PLAYERS_PENDING', missing: missing.rows };
+          }
+        }
         const cap = Number(tournament.rows[0].cap || 0);
         const approved = await client.query(
           `SELECT COUNT(*)::int AS n FROM tournament_registrations WHERE tournament_id = $1 AND status = 'approved'`,
@@ -1045,7 +1714,7 @@ export function createPgStore() {
         }
         const updated = await client.query(
           `UPDATE tournament_registrations
-              SET status = 'approved', reviewed_by = $2, reviewed_at = $3, updated_at = $3
+              SET status = 'approved', wait_reason = '', reviewed_by = $2, reviewed_at = $3, updated_at = $3
             WHERE id = $1 RETURNING *`,
           [registrationId, reviewerId, timestamp],
         );
@@ -1073,16 +1742,20 @@ export function createPgStore() {
         : [],
     getTournamentRules: (tournamentId) =>
       one('SELECT * FROM tournament_rules WHERE tournament_id = $1', [tournamentId]),
-    upsertTournamentRules: (row) =>
+    /** Null when the rules are no longer at the version that was read. */
+    upsertTournamentRules: (row, expectedVersion) =>
       one(
         `INSERT INTO tournament_rules
-           (tournament_id, points_win, points_tie, points_no_result, points_loss, tie_break_order, version, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6::jsonb,1,$7)
+           (tournament_id, points_win, points_tie, points_no_result, points_loss, tie_break_order, version, updated_at,
+            bonus_enabled, bonus_points)
+         VALUES ($1,$2,$3,$4,$5,$6::jsonb,1,$7,$8,$9)
          ON CONFLICT (tournament_id) DO UPDATE SET
            points_win = EXCLUDED.points_win, points_tie = EXCLUDED.points_tie,
            points_no_result = EXCLUDED.points_no_result, points_loss = EXCLUDED.points_loss,
            tie_break_order = EXCLUDED.tie_break_order,
+           bonus_enabled = EXCLUDED.bonus_enabled, bonus_points = EXCLUDED.bonus_points,
            version = tournament_rules.version + 1, updated_at = EXCLUDED.updated_at
+         WHERE tournament_rules.version = $10
          RETURNING *`,
         [
           row.tournament_id,
@@ -1092,6 +1765,9 @@ export function createPgStore() {
           row.points_loss,
           JSON.stringify(row.tie_break_order),
           row.updated_at,
+          row.bonus_enabled,
+          row.bonus_points,
+          expectedVersion,
         ],
       ),
     createTournamentStage: (row) =>
@@ -1141,7 +1817,27 @@ export function createPgStore() {
           row.created_at,
         ],
       ),
+    /** Saves a whole draw with one query. */
+    createFixtures: async (rows) => {
+      const saved = await many(
+        `INSERT INTO fixtures
+           (id, tournament_id, stage_id, round, slot, team_a_id, team_b_id, scheduled_at,
+            venue, status, placeholder, created_at, updated_at)
+         SELECT id, tournament_id, stage_id, round, slot, team_a_id, team_b_id, scheduled_at,
+                venue, status, placeholder, created_at, created_at
+           FROM jsonb_to_recordset($1::jsonb)
+             AS x(id text, tournament_id text, stage_id text, round text, slot int, team_a_id text,
+                  team_b_id text, scheduled_at bigint, venue text, status text, placeholder text,
+                  created_at bigint)
+         RETURNING *`,
+        [JSON.stringify(rows)],
+      );
+      return saved.sort((a, b) => a.slot - b.slot);
+    },
     getFixture: (id) => one('SELECT * FROM fixtures WHERE id = $1', [id]),
+    getFixtureByMatch: (matchId) => one('SELECT * FROM fixtures WHERE match_id = $1', [matchId]),
+    /** Its fixtures go with it; matches stay. */
+    deleteTournamentStage: (id) => q('DELETE FROM tournament_stages WHERE id = $1', [id]),
     listFixtures: (tournamentId) =>
       many(
         `SELECT * FROM fixtures WHERE tournament_id = $1
@@ -1162,6 +1858,7 @@ export function createPgStore() {
         winnerTeamId: 'winner_team_id',
         resultText: 'result_text',
         placeholder: 'placeholder',
+        bonusEligible: 'bonus_eligible',
         updatedAt: 'updated_at',
       };
       const sets = [];
@@ -1200,6 +1897,37 @@ export function createPgStore() {
           row.created_at,
         ],
       ),
+    /** Open matches this person may score. Same rules as matchAccess.js. */
+    listScorableMatchIds: async (userId) =>
+      (
+        await many(
+          `SELECT m.id
+             FROM matches m
+             LEFT JOIN tournaments t ON t.id = m.tournament_id
+            WHERE m.status IN ('setup', 'live')
+              AND CASE
+                WHEN t.id IS NULL THEN m.created_by = $1
+                ELSE COALESCE(NULLIF(t.owner_user_id, ''), t.created_by) = $1
+                  OR EXISTS (
+                    SELECT 1 FROM tournament_members mem
+                     WHERE mem.tournament_id = t.id AND mem.user_id = $1 AND mem.status = 'active'
+                       AND (mem.role IN ('owner', 'scorer')
+                         OR (mem.role = 'co_organizer' AND EXISTS (
+                           SELECT 1 FROM tournament_permissions p
+                            WHERE p.tournament_member_id = mem.id AND p.granted
+                              AND p.permission_key IN ('manage_tournament', 'manage_fixtures', 'score_matches')))))
+              END`,
+          [userId],
+        )
+      ).map((row) => row.id),
+    countMatchPlayers: (ids) =>
+      ids?.length
+        ? many(
+            `SELECT match_id, team_id, COUNT(*)::int AS players
+               FROM match_players WHERE match_id = ANY($1::text[]) GROUP BY match_id, team_id`,
+            [ids],
+          )
+        : [],
     listInningsForMatches: (ids) =>
       ids?.length
         ? many('SELECT * FROM innings WHERE match_id = ANY($1::text[]) ORDER BY match_id, number', [ids])
@@ -1228,7 +1956,7 @@ export function createPgStore() {
     /* ------------------------------------------- Phase 7: scoring commands */
     getScorerLease: (matchId) =>
       one('SELECT * FROM scorer_leases WHERE match_id = $1', [matchId]),
-    async acquireScorerLease({ matchId, userId, ttlMs, timestamp }) {
+    async acquireScorerLease({ matchId, userId, ttlMs, timestamp, deviceId = null, force = false }) {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
@@ -1241,23 +1969,30 @@ export function createPgStore() {
         const existing = (
           await client.query('SELECT * FROM scorer_leases WHERE match_id = $1 FOR UPDATE', [matchId])
         ).rows[0];
+        // The same account on a second phone is a different scorer.
+        const same =
+          existing?.scorer_user_id === userId &&
+          (!deviceId || !existing.device_id || existing.device_id === deviceId);
+        const active = existing && Number(existing.lease_expires_at) > timestamp;
         let row;
         if (!existing) {
           row = (
             await client.query(
-              `INSERT INTO scorer_leases (match_id, scorer_user_id, epoch, lease_expires_at, created_at, updated_at)
-               VALUES ($1,$2,1,$3,$4,$4) RETURNING *`,
-              [matchId, userId, timestamp + ttlMs, timestamp],
+              `INSERT INTO scorer_leases (match_id, scorer_user_id, epoch, lease_expires_at, created_at, updated_at, device_id)
+               VALUES ($1,$2,1,$3,$4,$4,$5) RETURNING *`,
+              [matchId, userId, timestamp + ttlMs, timestamp, deviceId],
             )
           ).rows[0];
-        } else if (existing.scorer_user_id === userId && Number(existing.lease_expires_at) > timestamp) {
+        } else if (same && active) {
           row = (
             await client.query(
-              `UPDATE scorer_leases SET lease_expires_at = $2, updated_at = $3 WHERE match_id = $1 RETURNING *`,
-              [matchId, timestamp + ttlMs, timestamp],
+              `UPDATE scorer_leases
+                  SET lease_expires_at = $2, updated_at = $3, device_id = COALESCE($4, device_id)
+                WHERE match_id = $1 RETURNING *`,
+              [matchId, timestamp + ttlMs, timestamp, deviceId],
             )
           ).rows[0];
-        } else if (existing.scorer_user_id !== userId && Number(existing.lease_expires_at) > timestamp) {
+        } else if (active && !force) {
           await client.query('ROLLBACK');
           return {
             held: true,
@@ -1269,9 +2004,10 @@ export function createPgStore() {
           row = (
             await client.query(
               `UPDATE scorer_leases
-                  SET scorer_user_id = $2, epoch = epoch + 1, lease_expires_at = $3, updated_at = $4
+                  SET scorer_user_id = $2, epoch = epoch + 1, lease_expires_at = $3, updated_at = $4,
+                      device_id = $5
                 WHERE match_id = $1 RETURNING *`,
-              [matchId, userId, timestamp + ttlMs, timestamp],
+              [matchId, userId, timestamp + ttlMs, timestamp, deviceId],
             )
           ).rows[0];
         }
@@ -1284,6 +2020,8 @@ export function createPgStore() {
             leaseExpiresAt: Number(row.lease_expires_at),
           },
           revision,
+          // Nobody else has scored since this phone last did.
+          resumed: Boolean(same && deviceId && existing.device_id === deviceId),
         };
       } catch (err) {
         await client.query('ROLLBACK').catch(() => {});
@@ -1550,9 +2288,20 @@ export function createPgStore() {
       ),
     insertNotification: (row) =>
       one(
-        `INSERT INTO notifications (id, user_id, actor_id, type, entity_id, is_read, created_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-        [row.id, row.user_id, row.actor_id ?? null, row.type, row.entity_id ?? null, row.is_read ? 1 : 0, row.created_at],
+        `INSERT INTO notifications
+           (id, user_id, actor_id, type, entity_id, is_read, created_at, title, message)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+        [
+          row.id,
+          row.user_id,
+          row.actor_id ?? null,
+          row.type,
+          row.entity_id ?? null,
+          row.is_read ? 1 : 0,
+          row.created_at,
+          row.title || '',
+          row.message || '',
+        ],
       ),
     listNotifications: (userId, limit = 50) =>
       many('SELECT * FROM notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2', [userId, limit]),
@@ -1918,6 +2667,30 @@ export function createPgStore() {
         ? many("SELECT * FROM live_streams WHERE status = 'live' ORDER BY updated_at DESC")
         : many('SELECT * FROM live_streams ORDER BY updated_at DESC'),
     getStream: (id) => one('SELECT * FROM live_streams WHERE id = $1', [id]),
+    /** The organiser's video for a match, or else the newest one an admin added. */
+    getMatchStream: (matchId, { own = false } = {}) =>
+      one(
+        `SELECT * FROM live_streams
+          WHERE match_id = $1 AND (is_match_stream OR (NOT $2::boolean AND status IN ('live', 'ended')))
+          ORDER BY is_match_stream DESC, (status = 'live') DESC, updated_at DESC LIMIT 1`,
+        [matchId, own],
+      ),
+    /** Adds the video at version 0, or changes the version the user saw; null when it is newer. */
+    saveMatchStream: (row) =>
+      row.expectedVersion === 0
+        ? one(
+            `INSERT INTO live_streams
+               (id, match_id, title, provider, playback_url, status, created_by, created_at, updated_at, is_match_stream)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,TRUE)
+             ON CONFLICT (match_id) WHERE is_match_stream DO NOTHING RETURNING *`,
+            [row.id, row.matchId, row.title, row.provider, row.playbackUrl, row.status, row.userId, row.at],
+          )
+        : one(
+            `UPDATE live_streams
+                SET title = $3, provider = $4, playback_url = $5, status = $6, updated_at = $7, version = version + 1
+              WHERE match_id = $1 AND is_match_stream AND version = $2 RETURNING *`,
+            [row.matchId, row.expectedVersion, row.title, row.provider, row.playbackUrl, row.status, row.at],
+          ),
     insertStream: (row) =>
       one(
         `INSERT INTO live_streams
