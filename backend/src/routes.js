@@ -457,7 +457,6 @@ function extraMatchData(match, events, current, teams, names, matchPlayers = [],
   const order = [];
   const fow = [];
   const overs = [];
-  const wagon = [];
   const extras = { wides: 0, noBalls: 0, byes: 0, legByes: 0, penalty: 0, total: 0 };
   let runs = 0;
   let wickets = 0;
@@ -495,9 +494,6 @@ function extraMatchData(match, events, current, teams, names, matchPlayers = [],
     if (!isWide) bat.balls += 1;
     if (batRuns === 4) bat.fours += 1;
     if (batRuns === 6) bat.sixes += 1;
-    if (batRuns >= 4 && wagon.length < 40) {
-      wagon.push({ angle: (wagon.length * 47) % 360, runs: batRuns });
-    }
 
     const bowl = bowler(e.bowler_id);
     if (!isWide && !isNoBall) bowl.balls += 1;
@@ -637,7 +633,6 @@ function extraMatchData(match, events, current, teams, names, matchPlayers = [],
   return {
     extras,
     oversRuns: overs.filter(Boolean),
-    wagon,
     battingCardHtml,
     bowlingCardHtml,
     fallOfWicketsHtml,

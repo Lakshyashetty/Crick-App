@@ -572,69 +572,6 @@ class _MatchDetailsScreenState extends State<MatchDetailsScreen> {
     }
   }
 
-  Future<void> _showPreferences() async {
-    await showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
-      backgroundColor: flowSurface,
-      builder: (sheetContext) => FlowTheme(
-        child: StatefulBuilder(
-          builder: (context, setSheet) => SafeArea(
-            top: false,
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(20, 0, 20, 22),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'Match preferences',
-                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-                  ),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'These settings are applied when you start scoring.',
-                    style: TextStyle(fontSize: 12, color: flowMuted),
-                  ),
-                  const SizedBox(height: 12),
-                  SwitchListTile(
-                    contentPadding: EdgeInsets.zero,
-                    value: _draft.wagonWheel,
-                    onChanged: (value) {
-                      setSheet(() => _draft.wagonWheel = value);
-                      setState(() {});
-                    },
-                    title: const Text(
-                      'Wagon wheel',
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    subtitle: const Text(
-                      'Show wagon wheel for 1s, 2s and 3s',
-                      style: TextStyle(fontSize: 11, color: flowMuted),
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  SizedBox(
-                    width: double.infinity,
-                    height: 44,
-                    child: FilledButton(
-                      onPressed: () => Navigator.of(sheetContext).pop(),
-                      child: const Text('Done'),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   Future<void> _nextToss() async {
     if (!_draft.canStart) {
       _snack('Pick at least two players in each squad first.');
@@ -870,13 +807,6 @@ class _MatchDetailsScreenState extends State<MatchDetailsScreen> {
         appBar: FlowAppBar(
           title: 'Start a match',
           onBack: widget.onBack,
-          actions: [
-            FlowCircleButton(
-              icon: Icons.settings_outlined,
-              tooltip: 'Match preferences',
-              onTap: _showPreferences,
-            ),
-          ],
         ),
         body: _loading
             ? const Center(
@@ -1210,35 +1140,6 @@ class _MatchDetailsScreenState extends State<MatchDetailsScreen> {
                   ),
                 ],
               ],
-              const SizedBox(height: 22),
-              Row(
-                children: [
-                  const Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Wagon wheel',
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        SizedBox(height: 3),
-                        Text(
-                          'Show wagon wheel for 1s, 2s and 3s',
-                          style: TextStyle(fontSize: 11, color: flowMuted),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Switch(
-                    value: _draft.wagonWheel,
-                    onChanged: (value) =>
-                        setState(() => _draft.wagonWheel = value),
-                  ),
-                ],
-              ),
               if (!_draft.canStart) ...[
                 const SizedBox(height: 16),
                 const FlowNotice(

@@ -77,7 +77,6 @@ class StartMatchDraft {
   int oversPerBowler = 4;
   int powerPlay = 6;
   BallType ballType = BallType.tennis;
-  bool wagonWheel = true;
 
   String? tossWinnerId;
   TossDecision tossDecision = TossDecision.bat;

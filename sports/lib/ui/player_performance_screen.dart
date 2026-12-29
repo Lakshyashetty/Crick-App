@@ -568,19 +568,8 @@ class _PlayerPerformanceScreenState extends State<PlayerPerformanceScreen> {
           title: 'Shot mapping is not recorded yet',
           body:
               'The scorer logs runs, extras, wickets and dismissals only. '
-              'Shot type and direction are not captured, so no shot or wagon '
-              'wheel numbers are shown rather than inventing them.',
-        ),
-        const SizedBox(height: 10),
-        _sectionBar(scheme, 'Wagon wheel'),
-        const SizedBox(height: 8),
-        _unavailableCard(
-          scheme,
-          title: 'Wagon wheel needs ball direction',
-          body:
-              'Once shot direction is captured while scoring, the wagon wheel '
-              'and scoring-zone percentages will build themselves from the '
-              'same ball log.',
+              'Shot type and direction are not captured, so no shot '
+              'numbers are shown rather than inventing them.',
         ),
       ],
     );

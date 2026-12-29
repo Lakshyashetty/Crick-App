@@ -130,12 +130,9 @@ void main() {
       scrollable: find.byType(Scrollable).first,
     );
     expect(find.text('Ball type'), findsOneWidget);
-    await tester.scrollUntilVisible(
-      find.text('Wagon wheel'),
-      180,
-      scrollable: find.byType(Scrollable).first,
-    );
-    expect(find.text('Wagon wheel'), findsOneWidget);
+    // The wagon wheel switch was removed on request.
+    expect(find.text('Wagon wheel'), findsNothing);
+    expect(find.byTooltip('Match preferences'), findsNothing);
     expect(find.text('Schedule match'), findsOneWidget);
     expect(find.text('Next (toss)'), findsOneWidget);
   });
