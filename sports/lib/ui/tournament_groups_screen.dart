@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 
 import '../data/tournament_api.dart';
+import '../data/v1_auth_retry.dart';
 import '../state/app_state.dart';
+import 'dispose_on_close.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
@@ -88,8 +90,11 @@ class _TournamentGroupsScreenState extends State<TournamentGroupsScreen> {
     var round = _rounds.isEmpty ? 'League Matches' : _rounds.first;
     final saved = await showDialog<bool>(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(
+      builder: (dialogContext) => DisposeOnClose(
+        notifiers: [name],
+        child: StatefulBuilder(
         builder: (dialogContext, setDialogState) => AlertDialog(
+          scrollable: true,
           title: const Text('Add group'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
@@ -128,6 +133,7 @@ class _TournamentGroupsScreenState extends State<TournamentGroupsScreen> {
           ],
         ),
       ),
+      ),
     );
     if (saved == true) {
       setState(() {
@@ -141,7 +147,6 @@ class _TournamentGroupsScreenState extends State<TournamentGroupsScreen> {
         ];
       });
     }
-    name.dispose();
   }
 
   Future<void> _done() async {
@@ -149,10 +154,13 @@ class _TournamentGroupsScreenState extends State<TournamentGroupsScreen> {
     if (token == null) return;
     setState(() => _saving = true);
     try {
-      await _api.update(token, widget.tournament.id, {
-        'rounds': _rounds,
-        'groups': _groups.map((g) => g.toJson()).toList(),
-      });
+      await withV1AuthRetry(
+        AppScope.of(context),
+        (t) => _api.update(t, widget.tournament.id, {
+          'rounds': _rounds,
+          'groups': _groups.map((g) => g.toJson()).toList(),
+        }),
+      );
       if (mounted) Navigator.pop(context, true);
     } catch (error) {
       if (!mounted) return;

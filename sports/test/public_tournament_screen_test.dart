@@ -13,6 +13,7 @@ class FakeTournamentApi extends V1Api {
   List<Map<String, dynamic>> players;
   final List<String> addedPlayers = [];
   final List<String> submittedTeams = [];
+  List<String> submittedPlayers = const [];
   Map<String, dynamic>? submittedResult;
   V1ApiException? submitError;
 
@@ -86,6 +87,52 @@ class FakeTournamentApi extends V1Api {
   ];
 
   @override
+  Future<List<Map<String, dynamic>>> fetchPublicTournamentAnnouncements(
+    String tournamentId,
+  ) async => [
+    {
+      'id': 'ann_1',
+      'title': 'Final match tomorrow',
+      'message': 'The semi-final starts at 3 PM.',
+      'category': 'schedule_change',
+      'status': 'published',
+      'pinned': true,
+      'publishedAt': 1800000000000,
+    },
+  ];
+
+  @override
+  Future<Map<String, dynamic>> fetchTournamentRules(String tournamentId) async => {
+    'pointsWin': 2,
+    'pointsTie': 1,
+    'pointsNoResult': 1,
+    'pointsLoss': 0,
+    'tieBreakOrder': ['points', 'nrr', 'wins'],
+  };
+
+  @override
+  Future<List<Map<String, dynamic>>> fetchPublicTournamentTeams(
+    String tournamentId,
+  ) async => [
+    {
+      'registrationId': 'reg_1',
+      'team': {'id': 't1', 'name': 'Alpha XI', 'shortName': 'ALP'},
+      'roster': [
+        {'playerId': 'p1', 'name': 'Asha One', 'role': 'batter'},
+        {'playerId': 'p2', 'name': 'Asha Two', 'role': 'bowler'},
+      ],
+    },
+  ];
+
+  List<Map<String, dynamic>> entries = [];
+
+  @override
+  Future<List<Map<String, dynamic>>> fetchMyEntries(
+    String accessToken,
+    String tournamentId,
+  ) async => entries;
+
+  @override
   Future<List<Map<String, dynamic>>> listMyTeams(String accessToken) async => [
     {'id': 't1', 'name': 'Alpha XI', 'shortName': 'ALP', 'membershipRole': 'owner'},
   ];
@@ -116,7 +163,9 @@ class FakeTournamentApi extends V1Api {
     required String accessToken,
     required String tournamentId,
     required String teamId,
+    required List<String> playerIds,
   }) async {
+    submittedPlayers = playerIds;
     if (submitError != null) throw submitError!;
     submittedTeams.add(teamId);
     submittedResult = {'id': 'reg_1', 'status': 'submitted', 'teamId': teamId};
@@ -173,8 +222,10 @@ void main() {
 
     await tester.tap(find.text('Fixtures'));
     await settle(tester);
-    expect(find.text('ALP vs BRV'), findsOneWidget);
-    expect(find.textContaining('Winner SF1 vs Winner SF2'), findsOneWidget);
+    expect(find.text('Alpha XI'), findsOneWidget);
+    expect(find.text('Bravo XI'), findsOneWidget);
+    expect(find.text('Winner SF1'), findsOneWidget);
+    expect(find.text('Winner SF2'), findsOneWidget);
     expect(find.textContaining('Oval'), findsWidgets);
 
     await tester.tap(find.text('Standings'));
@@ -182,6 +233,23 @@ void main() {
     expect(find.text('ALP'), findsOneWidget);
     expect(find.text('+1.250'), findsOneWidget);
     expect(find.text('-1.250'), findsOneWidget);
+
+    await tester.tap(find.text('Teams'));
+    await settle(tester);
+    expect(find.text('Alpha XI'), findsOneWidget);
+    expect(find.textContaining('Asha One'), findsOneWidget);
+
+    await tester.ensureVisible(find.text('Rules'));
+    await tester.tap(find.text('Rules'));
+    await settle(tester);
+    expect(find.text('Points rules'), findsOneWidget);
+    expect(find.text('2 pts'), findsOneWidget);
+
+    await tester.ensureVisible(find.text('Announcements'));
+    await tester.tap(find.text('Announcements'));
+    await settle(tester);
+    expect(find.text('Final match tomorrow'), findsOneWidget);
+    expect(find.textContaining('The semi-final starts at 3 PM.'), findsOneWidget);
   });
 
   testWidgets('signed-in captain adds players and submits registration', (tester) async {
@@ -218,6 +286,59 @@ void main() {
     expect(api.submittedTeams, ['t1']);
     expect(find.textContaining('Registration submitted'), findsOneWidget);
     expect(find.textContaining('status: submitted'), findsOneWidget);
+  });
+
+  testWidgets('only the ticked players are entered', (tester) async {
+    final state = await loggedInState();
+    final api = FakeTournamentApi(
+      players: [
+        for (var i = 1; i <= 3; i++)
+          {'id': 'pl_$i', 'name': 'Asha $i', 'role': 'batter'},
+      ],
+    );
+    await tester.binding.setSurfaceSize(const Size(360, 1800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      wrap(state, PublicTournamentScreen(tournamentId: 'cup1', v1Api: api)),
+    );
+    await settle(tester);
+    await tester.tap(find.text('Asha 2'));
+    await settle(tester);
+    expect(find.text('Squad (2 of 3)'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, 'Submit registration'));
+    await settle(tester);
+    expect(api.submittedPlayers, ['pl_1', 'pl_3']);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a captain who comes back sees the entry, not an empty form', (tester) async {
+    final state = await loggedInState();
+    final api = FakeTournamentApi()
+      ..entries = [
+        {
+          'id': 'reg_1',
+          'teamId': 't1',
+          'status': 'waitlisted',
+          'waitReason': 'players',
+          'playersRequired': true,
+          'canManage': true,
+          'roster': [
+            {'playerId': 'p1', 'name': 'Asha One', 'registered': true},
+            {'playerId': 'p2', 'name': 'Asha Two', 'registered': false},
+          ],
+        },
+      ];
+    await tester.binding.setSurfaceSize(const Size(360, 1600));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      wrap(state, PublicTournamentScreen(tournamentId: 'cup1', v1Api: api)),
+    );
+    await settle(tester);
+    expect(find.textContaining('1 player still needs to register'), findsOneWidget);
+    expect(find.text('Send links to players'), findsOneWidget);
+    expect(find.text('Submit registration'), findsNothing);
+    expect(find.textContaining('00:00'), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('registration errors are shown clearly', (tester) async {

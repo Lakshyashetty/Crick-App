@@ -106,6 +106,15 @@ export function registerScoringRoutes(router, { store, requireAuth, audit, now, 
 
   const scoring = createScoringService({ store, env, now, onCommitted });
 
+  /** Open matches the signed-in person may score; the app labels them with it. */
+  router.get(
+    '/me/scoring',
+    requireAuth,
+    asyncRoute(async (req, res) => {
+      res.json({ matchIds: await store.listScorableMatchIds(req.user.sub) });
+    }),
+  );
+
   router.post(
     '/matches/:id/lease',
     requireAuth,
@@ -115,6 +124,8 @@ export function registerScoringRoutes(router, { store, requireAuth, audit, now, 
         matchId,
         user: req.user,
         ttlSeconds: req.body?.ttlSeconds,
+        deviceId: req.body?.deviceId ? String(req.body.deviceId).slice(0, 64) : null,
+        takeOver: req.body?.takeOver === true,
       });
       await audit(req, 'match.lease_acquired', 'match', matchId, { epoch: result.lease.epoch });
       res.json(result);

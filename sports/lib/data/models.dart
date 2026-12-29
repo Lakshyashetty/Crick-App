@@ -188,6 +188,8 @@ class Match {
     this.createdAt,
     this.completedAt,
     this.resultText = '',
+    this.oversPerBowler,
+    this.powerPlay,
   });
 
   final String id;
@@ -204,6 +206,13 @@ class Match {
   final DateTime? createdAt;
   final DateTime? completedAt;
   final String resultText;
+
+  /// Most overs one bowler may bowl in an innings; null for no limit
+  /// (matches made before this was saved).
+  final int? oversPerBowler;
+
+  /// Power Play overs at the start of each innings; null or 0 for none.
+  final int? powerPlay;
 
   Match copyWith({
     MatchStatus? status,
@@ -224,6 +233,8 @@ class Match {
     createdAt: createdAt,
     completedAt: completedAt ?? this.completedAt,
     resultText: resultText ?? this.resultText,
+    oversPerBowler: oversPerBowler,
+    powerPlay: powerPlay,
   );
 
   Map<String, Object?> toMap() => {
@@ -241,6 +252,8 @@ class Match {
     'created_at': (createdAt ?? DateTime.now()).millisecondsSinceEpoch,
     'completed_at': completedAt?.millisecondsSinceEpoch,
     'result_text': resultText,
+    'overs_per_bowler': oversPerBowler,
+    'power_play': powerPlay,
   };
 
   static Match fromMap(Map<String, Object?> m) => Match(
@@ -269,6 +282,8 @@ class Match {
         ? null
         : DateTime.fromMillisecondsSinceEpoch(m['completed_at'] as int),
     resultText: (m['result_text'] as String?) ?? '',
+    oversPerBowler: (m['overs_per_bowler'] as num?)?.toInt(),
+    powerPlay: (m['power_play'] as num?)?.toInt(),
   );
 }
 
@@ -446,6 +461,7 @@ class BallEvent {
     } else if (runsBat > 0) {
       parts.add('$runsBat');
     } else {
+      if (isWicket) return 'W';
       parts.add('•');
     }
     if (isWicket) parts.add('W');

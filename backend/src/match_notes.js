@@ -125,7 +125,8 @@ export function buildMatchNotes({ match, innings, eventsByInnings, players = [] 
   };
 
   const startLabel = formatIst(match.created_at);
-  const endLabel = formatIst(match.updated_at || match.completed_at || Date.now());
+  const finished = ['completed', 'abandoned'].includes(match.status);
+  const endLabel = formatIst(match.completed_at || match.updated_at || Date.now());
 
   innings.forEach((inn, index) => {
     const events = eventsByInnings[inn.id] || [];
@@ -141,16 +142,17 @@ export function buildMatchNotes({ match, innings, eventsByInnings, players = [] 
       lines.push(`Innings started after the break.`);
     }
 
-    if (index === 0) {
+    // While an innings is being played only the score so far is a fact.
+    const playing = index === innings.length - 1 && !finished;
+    if (playing) {
+      lines.push(`Score: ${team} - ${stats.runs}/${stats.wickets} in ${overs} overs`);
+    } else if (index === 0) {
       const topLine = top.map((batter) => `${batter.name} ${batter.runs}`).join(', ');
       lines.push(
-        `Innings Break: ${team} - ${stats.runs}/${stats.wickets} in ${Math.ceil(
-          stats.legal / 6,
-        )} overs${topLine ? ` (${topLine})` : ''}`,
+        `Innings Break: ${team} - ${stats.runs}/${stats.wickets} in ${overs} overs${topLine ? ` (${topLine})` : ''}`,
       );
-      lines.push(`Innings ended at ${endLabel}.`);
     } else {
-      lines.push(`${team}: ${stats.runs} runs in ${Math.ceil(stats.legal / 6)} overs, Extras ${stats.extras}`);
+      lines.push(`${team}: ${stats.runs} runs in ${overs} overs, Extras ${stats.extras}`);
       for (const batter of top) {
         const boundary = `(${batter.fours} X 4, ${batter.sixes} X 6)`;
         lines.push(`${batter.name}: ${batter.runs} off ${batter.balls} balls ${boundary}`);
@@ -170,12 +172,10 @@ export function buildMatchNotes({ match, innings, eventsByInnings, players = [] 
       );
     }
 
-    if (index === innings.length - 1) {
+    if (index === innings.length - 1 && finished) {
       const topLine = top.map((batter) => `${batter.name} ${batter.runs}`).join(', ');
       lines.push(
-        `End of Day: ${team} - ${stats.runs}/${stats.wickets} in ${Math.ceil(
-          stats.legal / 6,
-        )} overs${topLine ? ` (${topLine})` : ''}`,
+        `Final score: ${team} - ${stats.runs}/${stats.wickets} in ${overs} overs${topLine ? ` (${topLine})` : ''}`,
       );
       lines.push(`Match ended at ${endLabel}.`);
       if (match.result_text) lines.push(match.result_text);

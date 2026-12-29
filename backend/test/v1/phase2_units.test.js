@@ -86,6 +86,7 @@ test('phone normalisation and OTP policy sanitisation', () => {
   assert.equal(normalizePhoneE164('00919876543210'), '+919876543210');
   assert.equal(normalizePhoneE164('01234567890'), '+911234567890');
   assert.equal(normalizePhoneE164('9876543210', '44'), '+449876543210');
+  assert.equal(normalizePhoneE164('+65 8123 4567'), '+6581234567');
   assert.equal(normalizePhoneE164('123'), null);
   assert.equal(normalizePhoneE164(''), null);
   assert.equal(normalizePhoneE164('abcdefghij'), null);

@@ -48,6 +48,14 @@ class StartMatchDraft {
   StartMatchMode mode;
   String? tournamentName;
 
+  /// Tournament schedule: gives the match id that belongs to the fixture.
+  Future<String> Function(int overs)? linkMatch;
+
+  /// Start a match inside a tournament: gives a match id that counts in its
+  /// points table, or null when this person may not add matches to it (then
+  /// it is saved as a match that does not count).
+  Future<String?> Function(int overs, String venue)? tournamentMatch;
+
   Team? teamA;
   Team? teamB;
 
@@ -655,6 +663,10 @@ class FlowUnderlineField extends StatelessWidget {
           onChanged: onChanged,
           enabled: enabled,
           textAlign: textAlign,
+          // The number pad has no way to close itself: a Done key, a tap
+          // anywhere else or a scroll puts it away.
+          textInputAction: TextInputAction.done,
+          onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(),
           cursorColor: flowTeal,
           style: TextStyle(
             fontSize: 14,

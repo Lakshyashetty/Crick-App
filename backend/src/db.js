@@ -15,13 +15,44 @@ if (!process.env.DATABASE_URL) {
   process.exit(1);
 }
 
-export const pool = new Pool({
+/** Server answers such as "wrong password"; trying again cannot help. */
+const isServerAnswer = (err) => /^[0-9A-Z]{5}$/.test(String(err?.code || '')) && Boolean(err?.severity);
+
+/**
+ * A slow or dropped network must not fail a request at the first try. Only
+ * opening the connection is repeated; no query has been sent at that point, so
+ * nothing can run twice.
+ */
+class SteadyPool extends Pool {
+  connect(cb, attemptsLeft = 2) {
+    if (!cb) {
+      return new Promise((resolve, reject) => {
+        this.connect((err, client) => (err ? reject(err) : resolve(client)));
+      });
+    }
+    super.connect((err, client, release) => {
+      if (!err || !attemptsLeft || isServerAnswer(err) || this.ending) return cb(err, client, release);
+      console.warn(`[db] connection was slow or dropped, trying again (${err.message})`);
+      setTimeout(() => this.connect(cb, attemptsLeft - 1), 300);
+    });
+    return undefined;
+  }
+}
+
+export const pool = new SteadyPool({
   connectionString: process.env.DATABASE_URL,
   ssl: String(process.env.PGSSL ?? '1') === '0' ? false : { rejectUnauthorized: false },
   max: Number(process.env.PG_POOL ?? 5),
-  idleTimeoutMillis: 30_000,
-  connectionTimeoutMillis: 10_000,
+  // Opening a connection is the slow part, so ready ones are kept.
+  idleTimeoutMillis: 10 * 60_000,
+  keepAlive: true,
+  // Give up on a stuck connection early and open another one.
+  connectionTimeoutMillis: 5_000,
 });
+
+// A connection that drops while idle is replaced on the next request. Without
+// this listener Node would stop the whole server.
+pool.on('error', (err) => console.warn('[db] idle connection closed:', err.message));
 
 export const q = (text, params) => pool.query(text, params);
 export const one = async (text, params) => (await pool.query(text, params)).rows[0] ?? null;

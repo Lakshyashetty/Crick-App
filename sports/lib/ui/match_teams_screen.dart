@@ -27,28 +27,42 @@ class _MatchTeamsScreenState extends State<MatchTeamsScreen> {
       _draft.teamA!.id != _draft.teamB!.id;
 
   Future<void> _pick(TeamSlot slot) async {
-    final team = await Navigator.of(context).push<Team>(
-      MaterialPageRoute(
-        builder: (_) => TeamPickerScreen(draft: _draft, slot: slot),
-      ),
-    );
-    if (team == null || !mounted) return;
-    setState(() {
-      if (slot == TeamSlot.a) {
-        _draft.teamA = team;
-        if (_draft.teamB?.id == team.id) _draft.teamB = null;
-      } else {
-        _draft.teamB = team;
-        if (_draft.teamA?.id == team.id) _draft.teamA = null;
-      }
-      _draft.tossWinnerId ??= team.id;
-    });
-    await Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => SelectSquadScreen(draft: _draft, team: team),
-      ),
-    );
-    if (!mounted) return;
+    // A team counts only once its squad is confirmed. Going back from the
+    // squad (button or swipe) returns to the team list, and leaving the list
+    // keeps the teams as they were.
+    final beforeA = _draft.teamA;
+    final beforeB = _draft.teamB;
+    final beforeToss = _draft.tossWinnerId;
+    while (true) {
+      final team = await Navigator.of(context).push<Team>(
+        MaterialPageRoute(
+          builder: (_) => TeamPickerScreen(draft: _draft, slot: slot),
+        ),
+      );
+      if (team == null || !mounted) return;
+      setState(() {
+        if (slot == TeamSlot.a) {
+          _draft.teamA = team;
+          if (_draft.teamB?.id == team.id) _draft.teamB = null;
+        } else {
+          _draft.teamB = team;
+          if (_draft.teamA?.id == team.id) _draft.teamA = null;
+        }
+        _draft.tossWinnerId ??= team.id;
+      });
+      final confirmed = await Navigator.of(context).push<bool>(
+        MaterialPageRoute(
+          builder: (_) => SelectSquadScreen(draft: _draft, team: team),
+        ),
+      );
+      if (!mounted) return;
+      if (confirmed == true) break;
+      setState(() {
+        _draft.teamA = beforeA;
+        _draft.teamB = beforeB;
+        _draft.tossWinnerId = beforeToss;
+      });
+    }
     setState(() => _revealMatchup = _bothSelected);
     if (!_bothSelected) {
       if (_showDetails) setState(() => _showDetails = false);
@@ -77,6 +91,8 @@ class _MatchTeamsScreenState extends State<MatchTeamsScreen> {
                 Expanded(
                   child: LayoutBuilder(
                     builder: (context, constraints) => SingleChildScrollView(
+                      keyboardDismissBehavior:
+                          ScrollViewKeyboardDismissBehavior.onDrag,
                       child: ConstrainedBox(
                         constraints: BoxConstraints(
                           minHeight: constraints.maxHeight,

@@ -110,7 +110,11 @@ class _LiveStripState extends State<LiveStrip> {
                       showModalBottomSheet<void>(
                         context: context,
                         showDragHandle: true,
-                        builder: (_) => _RemoteMatchSheet(match: m),
+                        isScrollControlled: true,
+                        builder: (_) => SafeArea(
+                          top: false,
+                          child: _RemoteMatchSheet(match: m),
+                        ),
                       );
                     }
                   },
@@ -201,7 +205,7 @@ class _RemoteMatchSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return Padding(
+    return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(20, 4, 20, 28),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -213,7 +217,7 @@ class _RemoteMatchSheet extends StatelessWidget {
           ),
           const SizedBox(height: 4),
           Text(
-            'Live from the backend',
+            'Live score',
             style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
           ),
           const SizedBox(height: 18),
@@ -240,7 +244,7 @@ class _RemoteMatchSheet extends StatelessWidget {
           ),
           const SizedBox(height: 18),
           Text(
-            'This score is computed by the backend from the ball log. Open the app’s Cricket tab to score locally.',
+            'Updated ball by ball. Open the Cricket tab to score a match yourself.',
             style: TextStyle(
               fontSize: 12,
               height: 1.4,

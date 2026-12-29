@@ -21,3 +21,6 @@ hs_err_pid*.log
 backend/auto.crt
 backend/auto.key
 
+
+*.zip
+sports/android/build/

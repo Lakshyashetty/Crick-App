@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
 
+import '../data/tournament_api.dart';
+import '../data/v1_auth_retry.dart';
+import '../state/app_state.dart';
 import 'match_teams_screen.dart';
 import 'start_match_shared.dart';
 import 'theme.dart';
@@ -14,14 +17,70 @@ class MatchSetupScreen extends StatefulWidget {
 class _MatchSetupScreenState extends State<MatchSetupScreen> {
   StartMatchMode _mode = StartMatchMode.tournament;
   int _selectedTournament = 0;
+  List<_TournamentPreview> _tournaments = const [];
+  bool _loading = true;
+  bool _started = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_started) return;
+    _started = true;
+    _load();
+  }
+
+  Future<void> _load() async {
+    final app = AppScope.of(context);
+    var items = const <Tournament>[];
+    if (app.session != null) {
+      try {
+        items = await withV1AuthRetry(app, (token) => TournamentApi().list(token));
+      } catch (_) {
+        // The empty list offers a single match instead.
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _tournaments = [
+        for (final item in items)
+          _TournamentPreview(item.id, item.name, item.city, flowShortName(item.name)),
+      ];
+      _loading = false;
+    });
+  }
 
   void _next() {
+    final inTournament =
+        _mode == StartMatchMode.tournament && _tournaments.isNotEmpty;
     final draft = StartMatchDraft(
-      mode: _mode,
-      tournamentName: _mode == StartMatchMode.tournament
+      mode: inTournament ? StartMatchMode.tournament : StartMatchMode.individual,
+      tournamentName: inTournament
           ? _tournaments[_selectedTournament].name
           : null,
     );
+    if (inTournament) {
+      final tournamentId = _tournaments[_selectedTournament].id;
+      final app = AppScope.of(context);
+      draft.tournamentMatch = (overs, venue) async {
+        try {
+          return await withV1AuthRetry(
+            app,
+            (token) => TournamentApi().tournamentMatchId(
+              token,
+              tournamentId,
+              teamAId: draft.teamA!.id,
+              teamBId: draft.teamB!.id,
+              overs: overs,
+              venue: venue,
+            ),
+          );
+        } on TournamentApiException catch (error) {
+          // Only the organiser side may add matches to the points table.
+          if (error.statusCode == 403) return null;
+          rethrow;
+        }
+      };
+    }
     Navigator.of(
       context,
     ).push(MaterialPageRoute(builder: (_) => MatchTeamsScreen(draft: draft)));
@@ -153,13 +212,24 @@ class _MatchSetupScreenState extends State<MatchSetupScreen> {
               style: AppText.headlineMd.copyWith(color: AppColors.textPrimary),
             ),
             const Spacer(),
-            Text(
-              '${_tournaments.length} active',
-              style: AppText.labelMd.copyWith(color: AppColors.textMuted),
-            ),
+            if (_tournaments.isNotEmpty)
+              Text(
+                '${_tournaments.length}',
+                style: AppText.labelMd.copyWith(color: AppColors.textMuted),
+              ),
           ],
         ),
         const SizedBox(height: 12),
+        if (_loading)
+          const Padding(
+            padding: EdgeInsets.all(24),
+            child: Center(child: CircularProgressIndicator()),
+          )
+        else if (_tournaments.isEmpty)
+          Text(
+            'You have no tournaments yet. Tap Next to score a single match, or create a tournament from Home.',
+            style: AppText.bodySm.copyWith(color: AppColors.textMuted),
+          ),
         for (var i = 0; i < _tournaments.length; i++) ...[
           _TournamentTile(
             tournament: _tournaments[i],
@@ -350,8 +420,6 @@ class _ModeCard extends StatelessWidget {
   }
 }
 
-enum _MarkAccent { blue, red, neutral }
-
 class _TournamentTile extends StatelessWidget {
   const _TournamentTile({
     required this.tournament,
@@ -365,21 +433,6 @@ class _TournamentTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final accent = tournament.accent;
-    final markColor = accent == _MarkAccent.red
-        ? AppColors.onLiveRedContainer
-        : AppColors.textPrimary;
-    final markBackground = switch (accent) {
-      _MarkAccent.blue => AppColors.teamBlue.withValues(alpha: 0.25),
-      _MarkAccent.red => AppColors.liveRedContainer,
-      _MarkAccent.neutral => AppColors.iosCardElevated,
-    };
-    final markBorder = switch (accent) {
-      _MarkAccent.blue => AppColors.teamBlue.withValues(alpha: 0.4),
-      _MarkAccent.red => AppColors.onLiveRedContainer.withValues(alpha: 0.3),
-      _MarkAccent.neutral => AppColors.iosHairline,
-    };
-
     return AnimatedContainer(
       duration: const Duration(milliseconds: 160),
       curve: Curves.easeOut,
@@ -405,18 +458,20 @@ class _TournamentTile extends StatelessWidget {
                   height: 48,
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
-                    color: markBackground,
+                    color: AppColors.teamBlue.withValues(alpha: 0.25),
                     borderRadius: BorderRadius.circular(AppRadii.lg),
-                    border: Border.all(color: markBorder),
+                    border: Border.all(
+                      color: AppColors.teamBlue.withValues(alpha: 0.4),
+                    ),
                   ),
                   child: Text(
                     tournament.mark,
-                    style: TextStyle(
+                    style: const TextStyle(
                       fontFamily: AppFonts.mono,
-                      fontSize: tournament.largeMark ? 15 : 12,
+                      fontSize: 12,
                       fontWeight: FontWeight.w600,
                       letterSpacing: -0.3,
-                      color: markColor,
+                      color: AppColors.textPrimary,
                     ),
                   ),
                 ),
@@ -487,39 +542,10 @@ class _TournamentTile extends StatelessWidget {
 }
 
 class _TournamentPreview {
-  const _TournamentPreview(
-    this.name,
-    this.city,
-    this.mark, {
-    this.accent = _MarkAccent.blue,
-    this.largeMark = false,
-  });
+  const _TournamentPreview(this.id, this.name, this.city, this.mark);
 
+  final String id;
   final String name;
   final String city;
   final String mark;
-  final _MarkAccent accent;
-  final bool largeMark;
 }
-
-const _tournaments = [
-  _TournamentPreview(
-    'TRIVAB BAPL 3.0 (WARMUP-UP MATCHES)',
-    'Mumbai',
-    'T20',
-    largeMark: true,
-  ),
-  _TournamentPreview('BAPL CORPORATE CUP', 'Mumbai', 'BAPL'),
-  _TournamentPreview(
-    'TRIVAB BAPL 3.0',
-    'Mumbai',
-    'TRIV',
-    accent: _MarkAccent.red,
-  ),
-  _TournamentPreview(
-    'BAPL CORPORATE CUP',
-    'Mumbai',
-    'BAPL',
-    accent: _MarkAccent.neutral,
-  ),
-];

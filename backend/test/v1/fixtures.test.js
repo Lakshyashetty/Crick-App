@@ -9,6 +9,7 @@ import {
   findScheduleConflict,
   generateKnockout,
   generateRoundRobin,
+  knockoutNext,
 } from '../../src/v1/fixtures.js';
 
 const PASSWORD = 'correct horse battery staple';
@@ -48,6 +49,15 @@ test('round robin generation handles even teams, odd-team byes and double round 
   assert.equal(scheduled[1].scheduledAt - scheduled[0].scheduledAt, 30 * 60_000);
 });
 
+test('matches per day: the next day starts at the same time', () => {
+  const day = 24 * 60 * 60_000;
+  const list = generateRoundRobin(['a', 'b', 'c', 'd'], { startAt: day, intervalMinutes: 90, matchesPerDay: 2 });
+  assert.deepEqual(
+    list.map((f) => (f.scheduledAt - day) / 60_000),
+    [0, 90, 1440, 1530, 2880, 2970],
+  );
+});
+
 test('knockout generation creates byes and placeholder later rounds', () => {
   const four = generateKnockout(['a', 'b', 'c', 'd']);
   assert.equal(four.length, 3);
@@ -59,7 +69,21 @@ test('knockout generation creates byes and placeholder later rounds', () => {
   assert.equal(five.filter((f) => f.round === 'Quarter-final').length, 4);
   assert.equal(five.filter((f) => f.round === 'Semi-final').length, 2);
   assert.equal(five.filter((f) => f.round === 'Final').length, 1);
-  assert.ok(five.every((f) => f.scheduledAt != null));
+  // A bye takes no time and no ground; every real match has a start time.
+  assert.ok(five.every((f) => (f.scheduledAt == null) === f.bye));
+  // Teams with a bye are already in the semi-finals.
+  const semis = five.filter((f) => f.round === 'Semi-final');
+  assert.deepEqual(semis.map((f) => [f.teamAId, f.teamBId]), [['a', null], ['b', 'c']]);
+  const eight = generateKnockout(['1', '2', '3', '4', '5', '6', '7', '8']);
+  assert.deepEqual(
+    eight.slice(0, 4).map((f) => `${f.teamAId}-${f.teamBId}`),
+    ['1-8', '4-5', '2-7', '3-6'],
+  );
+  assert.deepEqual(knockoutNext(7, 0), { index: 4, side: 'a' });
+  assert.deepEqual(knockoutNext(7, 3), { index: 5, side: 'b' });
+  assert.deepEqual(knockoutNext(7, 5), { index: 6, side: 'b' });
+  assert.equal(knockoutNext(7, 6), null);
+  assert.equal(knockoutNext(1, 0), null);
   const two = generateKnockout(['a', 'b']);
   assert.equal(two.length, 1);
   assert.equal(two[0].round, 'Final');
@@ -77,6 +101,29 @@ test('schedule conflict detection catches team and venue clashes', () => {
   assert.equal(findScheduleConflict(existing, { teamAId: 'c', teamBId: 'd', scheduledAt: 1000, venue: 'oval' }).reason, 'venue');
   assert.equal(findScheduleConflict(existing, { teamAId: 'a', teamBId: 'b', scheduledAt: 1000 }, { ignoreId: 'fx1' }), null);
   assert.equal(findScheduleConflict(existing, { teamAId: 'a', teamBId: 'c', scheduledAt: 1000, status: 'cancelled' }), null);
+});
+
+test('NRR: a small side that loses all its wickets is charged the full overs', () => {
+  const ball = (innings, seq, runs, wicket = 0) => ({
+    id: `${innings}_${seq}`, innings_id: innings, seq, batter_id: 'p1', non_striker_id: 'p2', bowler_id: 'p3',
+    runs_bat: runs, extra_runs: 0, extra_type: 'none', is_wicket: wicket, wicket_type: wicket ? 'bowled' : null,
+  });
+  const data = {
+    teams: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }],
+    fixtures: [{ id: 'f', team_a_id: 'a', team_b_id: 'b', status: 'completed', match_id: 'm' }],
+    matchesById: { m: { id: 'm', status: 'completed', overs: 2 } },
+    inningsByMatch: {
+      m: [
+        { id: 'i1', number: 1, batting_team_id: 'a', bowling_team_id: 'b' },
+        { id: 'i2', number: 2, batting_team_id: 'b', bowling_team_id: 'a', target: 6 },
+      ],
+    },
+    eventsByInnings: { i1: [ball('i1', 1, 5), ball('i1', 2, 0, 1)], i2: [ball('i2', 1, 6)] },
+  };
+  const overs = (rows) => rows.find((row) => row.teamId === 'a').oversFor;
+  assert.equal(overs(computeStandings({ ...data, squadSizes: { m: { a: 2, b: 2 } } })), '2.0');
+  assert.equal(overs(computeStandings({ ...data, squadSizes: { m: { a: 5, b: 5 } } })), '0.2');
+  assert.equal(overs(computeStandings(data)), '0.2');
 });
 
 function ballsFor(inningsId, count, runs) {
@@ -195,6 +242,7 @@ async function setup(tctx) {
     const team = res.body.team;
     store.seedPlayer({ id: `${prefix}_1`, name: `${name} 1`, team_id: team.id });
     store.seedPlayer({ id: `${prefix}_2`, name: `${name} 2`, team_id: team.id });
+    store.registerTeamPlayers(team.id);
     return team;
   };
   const teams = [
@@ -264,7 +312,7 @@ test('HTTP: preview, publish fixtures, schedule conflicts, link matches and stan
   });
   assert.equal(koPreview.status, 200);
   assert.equal(koPreview.body.byes, 1);
-  assert.ok(koPreview.body.fixtures.some((f) => f.round === 'Final' && !f.teamA && !f.teamB));
+  assert.ok(koPreview.body.fixtures.some((f) => f.round === 'Final' && f.teamA && !f.teamB && !f.bye));
 
   // Publish round robin fixtures for all 4 teams.
   const published = await app.request('POST', `/tournaments/${tid}/fixtures/publish`, {
@@ -359,7 +407,13 @@ test('HTTP: preview, publish fixtures, schedule conflicts, link matches and stan
   // Rules update bumps version and affects recomputation.
   const rules1 = await app.request('PATCH', `/tournaments/${tid}/rules`, {
     token: tokens.alice,
-    body: { pointsWin: 3, tieBreakOrder: ['points', 'nrr', 'wins', 'name'] },
+    body: {
+      pointsWin: 3,
+      tieBreakOrder: ['points', 'nrr', 'wins', 'name'],
+      expectedVersion: 0,
+      recalculate: true,
+      reason: 'Agreed with the captains',
+    },
   });
   assert.equal(rules1.status, 200);
   assert.equal(rules1.body.rules.pointsWin, 3);
@@ -434,4 +488,78 @@ test('HTTP: knockout placeholders require both teams before match creation, and 
   assert.equal((await app.request('GET', `/tournaments/${draftId}/fixtures`)).status, 404);
   assert.equal((await app.request('GET', `/tournaments/${draftId}/standings`)).status, 404);
   assert.equal((await app.request('GET', `/tournaments/${draftId}/rules`)).status, 404);
+});
+
+test('HTTP: knockout winners move on, a scored match fills its result, and only an unplayed draw can be deleted', async (tctx) => {
+  const { app, tokens, teams, tournament, store } = await setup(tctx);
+  const base = `/tournaments/${tournament.id}`;
+  const act = (method, path, body, token = tokens.alice) => app.request(method, `${base}${path}`, { token, body });
+  const publish = async () => {
+    const res = await act('POST', '/fixtures/publish', {
+      format: 'knockout', startAt: 1_800_000_000_000, intervalMinutes: 60, matchesPerDay: 2, venue: 'Oval',
+    });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    return res.body;
+  };
+  const list = async () => (await act('GET', '/fixtures')).body;
+  const final = async () => (await list()).items.find((f) => f.round === 'Final');
+
+  // A draw made by mistake can go, by the organiser only.
+  const wrong = await publish();
+  assert.equal((await act('DELETE', `/stages/${wrong.stage.id}`, undefined, tokens.bob)).status, 403);
+  assert.equal((await act('DELETE', `/stages/${wrong.stage.id}`)).status, 200);
+  assert.equal((await list()).items.length, 0);
+
+  const { stage, fixtures } = await publish();
+  assert.equal((await list()).stages[0].id, stage.id);
+  const [one, two] = fixtures;
+
+  const tie = await act('POST', `/fixtures/${one.id}/result`, { status: 'completed' });
+  assert.equal(tie.status, 422);
+  await act('POST', `/fixtures/${one.id}/result`, { status: 'completed', winnerTeamId: one.teamB.id });
+  assert.equal((await final()).teamA.id, one.teamB.id);
+  // Corrected result.
+  await act('POST', `/fixtures/${one.id}/result`, { status: 'completed', winnerTeamId: one.teamA.id });
+  assert.equal((await final()).teamA.id, one.teamA.id);
+
+  // The second semi-final is scored in the app.
+  const linked = await act('POST', `/fixtures/${two.id}/match`, { overs: 5 });
+  const matchId = linked.body.match.matchId;
+  const match = store.__state.matches.find((m) => m.id === matchId);
+  match.status = 'live';
+  await app.fixtureHooks.changed(matchId);
+  assert.equal((await list()).items.find((f) => f.id === two.id).status, 'live');
+  store.__state.innings.push(
+    { id: 'k1', match_id: matchId, number: 1, batting_team_id: two.teamA.id, bowling_team_id: two.teamB.id, target: null },
+    { id: 'k2', match_id: matchId, number: 2, batting_team_id: two.teamB.id, bowling_team_id: two.teamA.id, target: 7 },
+  );
+  store.__state.events.push(...ballsFor('k1', 6, 1), ...ballsFor('k2', 6, 2));
+  Object.assign(match, { status: 'completed', result_text: 'Won by 10 wickets' });
+  await app.fixtureHooks.changed(matchId);
+  const played = (await list()).items.find((f) => f.id === two.id);
+  assert.equal(played.status, 'completed');
+  assert.equal(played.winnerTeamId, two.teamB.id);
+  assert.equal(played.resultText, 'Won by 10 wickets');
+  assert.equal((await final()).teamB.id, two.teamB.id);
+  // Undo of the last ball reopens it.
+  match.status = 'live';
+  await app.fixtureHooks.changed(matchId);
+  assert.equal((await final()).teamB, null);
+  match.status = 'completed';
+  await app.fixtureHooks.changed(matchId);
+
+  assert.equal((await act('DELETE', `/stages/${stage.id}`)).body.error.code, 'SCHEDULE_STARTED');
+  const last = await final();
+  assert.equal((await act('POST', `/fixtures/${last.id}/match`, { overs: 5 })).status, 201);
+  const late = await act('POST', `/fixtures/${one.id}/result`, { status: 'completed', winnerTeamId: one.teamB.id });
+  assert.equal(late.body.error.code, 'NEXT_MATCH_STARTED');
+
+  // Captains hear about the schedule and about a new time, each with a full text.
+  const notes = store.__state.notifications.filter((n) => n.user_id === 'u_bob');
+  assert.match(notes.find((n) => n.type === 'tournament.fixtures_published').message, /^Bravo XI has 1 match in Fixture Cup\. First match: .+ vs .+ on .+ at Oval\.$/);
+  const moved = await act('PATCH', `/fixtures/${last.id}`, { scheduledAt: last.scheduledAt + 3_600_000 });
+  assert.equal(moved.status, 200);
+  assert.ok(store.__state.notifications.some((n) => n.type === 'tournament.fixture_changed' && /is now on/.test(n.message)));
+  const crowded = await act('POST', '/fixtures/preview', { format: 'round_robin', startAt: 1, intervalMinutes: 600, matchesPerDay: 5 });
+  assert.equal(crowded.status, 422);
 });

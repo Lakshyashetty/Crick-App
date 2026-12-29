@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../data/discovery_api.dart';
 import '../state/app_state.dart';
+import 'dispose_on_close.dart';
 import 'widgets.dart';
 
 class GroupsScreen extends StatefulWidget {
@@ -59,7 +60,9 @@ class _GroupsScreenState extends State<GroupsScreen> {
     final city = TextEditingController();
     final created = await showDialog<bool>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
+      builder: (dialogContext) => DisposeOnClose(
+        notifiers: [name, description, city],
+        child: AlertDialog(
         title: const Text('Create cricket community'),
         content: SingleChildScrollView(
           child: Column(
@@ -99,6 +102,7 @@ class _GroupsScreenState extends State<GroupsScreen> {
           ),
         ],
       ),
+      ),
     );
     if (created == true) {
       final token = _token;
@@ -111,9 +115,6 @@ class _GroupsScreenState extends State<GroupsScreen> {
           city: city.text.trim(),
         );
         if (!mounted) return;
-        name.dispose();
-        description.dispose();
-        city.dispose();
         await Navigator.of(context).push(
           MaterialPageRoute(
             builder: (_) => GroupDetailScreen(initial: group, token: token),
@@ -132,10 +133,6 @@ class _GroupsScreenState extends State<GroupsScreen> {
           ),
         );
       }
-    } else {
-      name.dispose();
-      description.dispose();
-      city.dispose();
     }
   }
 

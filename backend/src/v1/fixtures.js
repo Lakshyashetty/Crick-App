@@ -11,10 +11,35 @@ export class FixtureError extends Error {
 }
 
 const MINUTE = 60 * 1000;
+const DAY = 24 * 60 * MINUTE;
+
+/**
+ * Hands out start times one after the other. With matchesPerDay the next match
+ * after a full day starts at the first match's time on the following day.
+ */
+function timeSlots({ startAt = null, intervalMinutes = 60, matchesPerDay = 0 }) {
+  if (startAt == null) return () => null;
+  const interval = Math.max(5, Number(intervalMinutes) || 60) * MINUTE;
+  const perDay = Math.max(0, Number(matchesPerDay) || 0);
+  let count = 0;
+  return () => {
+    const day = perDay ? Math.floor(count / perDay) : 0;
+    const position = perDay ? count % perDay : count;
+    count += 1;
+    return Number(startAt) + day * DAY + position * interval;
+  };
+}
 
 export function generateRoundRobin(
   teamIds,
-  { double = false, startAt = null, intervalMinutes = 60, venue = '', roundPrefix = 'Round' } = {},
+  {
+    double = false,
+    startAt = null,
+    intervalMinutes = 60,
+    matchesPerDay = 0,
+    venue = '',
+    roundPrefix = 'Round',
+  } = {},
 ) {
   const ids = (teamIds || []).filter(Boolean);
   if (ids.length < 2) throw new FixtureError('At least 2 teams are required to generate fixtures', 'TEAMS_REQUIRED');
@@ -24,7 +49,7 @@ export function generateRoundRobin(
   const n = teams.length;
   const roundsCount = n - 1;
   const half = n / 2;
-  const intervalMs = Math.max(5, Number(intervalMinutes) || 60) * MINUTE;
+  const nextTime = timeSlots({ startAt, intervalMinutes, matchesPerDay });
 
   // Circle method: keep position 0 fixed, rotate the rest.
   const rounds = [];
@@ -56,8 +81,8 @@ export function generateRoundRobin(
         teamBId,
         bye,
         placeholder: bye ? 'BYE' : '',
-        scheduledAt: startAt != null ? Number(startAt) + counter * intervalMs : null,
-        venue: venue || '',
+        scheduledAt: bye ? null : nextTime(),
+        venue: bye ? '' : venue || '',
       });
       counter += 1;
     }
@@ -78,82 +103,92 @@ export function knockoutRoundName(teamsRemaining) {
 
 export function generateKnockout(
   teamIds,
-  { startAt = null, intervalMinutes = 60, venue = '' } = {},
+  { startAt = null, intervalMinutes = 60, matchesPerDay = 0, venue = '' } = {},
 ) {
   const ids = (teamIds || []).filter(Boolean);
   if (ids.length < 2) throw new FixtureError('At least 2 teams are required to generate fixtures', 'TEAMS_REQUIRED');
   const unique = [...new Set(ids)];
   if (unique.length !== ids.length) throw new FixtureError('Duplicate team in fixture generation', 'DUPLICATE_TEAM');
   const size = 2 ** Math.ceil(Math.log2(ids.length));
-  const roundsCount = Math.log2(size);
-  const intervalMs = Math.max(5, Number(intervalMinutes) || 60) * MINUTE;
+  const nextTime = timeSlots({ startAt, intervalMinutes, matchesPerDay });
   const fixtures = [];
   let counter = 0;
-  let roundTeams = size;
 
-  // Bracket seeding: pair seed i with seed (size-1-i); missing seeds become
-  // byes for the higher seed.
-  const pairs = [];
-  for (let i = 0; i < size / 2; i += 1) {
-    const a = ids[i] ?? null;
-    const bIdx = size - 1 - i;
-    const b = bIdx >= ids.length ? null : ids[bIdx];
-    pairs.push([a, b]);
+  // Neighbouring matches meet in the next round, and the best two seeds can
+  // only meet in the final. Missing seeds become byes for the higher seed.
+  let order = [0];
+  while (order.length < size / 2) {
+    const total = order.length * 2;
+    order = order.flatMap((seed) => [seed, total - 1 - seed]);
   }
-
-  const roundName1 = knockoutRoundName(size);
-  for (const [a, b] of pairs) {
-    if (a == null && b == null) continue;
-    const teamAId = a ?? b;
-    const teamBId = a != null && b != null ? b : null;
+  for (const seed of order) {
+    const teamBId = ids[size - 1 - seed] ?? null;
+    const bye = teamBId == null;
     fixtures.push({
-      round: roundName1,
+      round: knockoutRoundName(size),
       slot: counter,
-      teamAId,
+      teamAId: ids[seed],
       teamBId,
-      bye: teamBId == null,
-      placeholder: teamBId == null ? 'BYE' : '',
-      scheduledAt: startAt != null ? Number(startAt) + counter * intervalMs : null,
-      venue: venue || '',
+      bye,
+      placeholder: bye ? 'BYE' : '',
+      scheduledAt: bye ? null : nextTime(),
+      venue: bye ? '' : venue || '',
     });
     counter += 1;
   }
 
-  // Later rounds are placeholders filled in after earlier results.
-  roundTeams = size / 2;
-  while (roundTeams >= 2) {
-    const name = knockoutRoundName(roundTeams);
-    const count = Math.max(1, Math.floor(roundTeams / 2));
-    if (roundTeams === 2) {
+  // Later rounds wait for the winners of the round before.
+  for (let teams = size / 2; teams >= 2; teams /= 2) {
+    const before = knockoutRoundName(teams * 2);
+    for (let i = 0; i < teams / 2; i += 1) {
       fixtures.push({
-        round: 'Final',
+        round: knockoutRoundName(teams),
         slot: counter,
         teamAId: null,
         teamBId: null,
         bye: false,
-        placeholder: 'Winner SF1 vs Winner SF2',
-        scheduledAt: startAt != null ? Number(startAt) + counter * intervalMs : null,
+        placeholder: `Winner of ${before} ${i * 2 + 1} vs Winner of ${before} ${i * 2 + 2}`,
+        scheduledAt: nextTime(),
         venue: venue || '',
       });
       counter += 1;
-    } else {
-      for (let i = 0; i < count; i += 1) {
-        fixtures.push({
-          round: name,
-          slot: counter,
-          teamAId: null,
-          teamBId: null,
-          bye: false,
-          placeholder: `Winner of previous round #${i * 2 + 1} vs #${i * 2 + 2}`,
-          scheduledAt: startAt != null ? Number(startAt) + counter * intervalMs : null,
-          venue: venue || '',
-        });
-        counter += 1;
-      }
     }
-    roundTeams /= 2;
   }
+  // A team with a bye is already through.
+  fixtures.forEach((fixture, index) => {
+    if (!fixture.bye) return;
+    const next = knockoutNext(fixtures.length, index);
+    if (next) fixtures[next.index][next.side === 'a' ? 'teamAId' : 'teamBId'] = fixture.teamAId;
+  });
   return fixtures;
+}
+
+/**
+ * Where the winner of match [index] plays next. A knockout draw is stored round
+ * by round, so [total] is always 1, 3, 7, 15 ... matches.
+ */
+export function knockoutNext(total, index) {
+  let start = 0;
+  for (let matches = (total + 1) / 2; matches > 1; matches /= 2) {
+    if (index < start + matches) {
+      const position = index - start;
+      return { index: start + matches + Math.floor(position / 2), side: position % 2 ? 'b' : 'a' };
+    }
+    start += matches;
+  }
+  return null;
+}
+
+/** Winner of a scored match; null for a tie or when one side never batted. */
+export function matchWinner(match, innings = [], eventsByInnings = {}) {
+  const [first, second] = [...innings]
+    .sort((a, b) => Number(a.number) - Number(b.number))
+    .map((inn) => ({
+      team: inn.batting_team_id,
+      runs: Number(computeInnings(eventsByInnings[inn.id] || [], Number(match.overs) || 20, inn.target).runs || 0),
+    }));
+  if (!first || !second || first.runs === second.runs) return null;
+  return first.runs > second.runs ? first.team : second.team;
 }
 
 /** Find a same-time team or venue clash against existing fixtures. */
@@ -191,7 +226,10 @@ const emptyRow = (team) => ({
   lost: 0,
   tied: 0,
   noResult: 0,
+  basePoints: 0,
+  bonusPoints: 0,
   points: 0,
+  matches: [],
   runsFor: 0,
   ballsFor: 0,
   runsAgainst: 0,
@@ -203,6 +241,8 @@ const oversText = (balls) => `${Math.floor(balls / 6)}.${balls % 6}`;
 /**
  * Compute standings from completed fixtures / linked matches.
  * NRR uses aggregate runs and overs; an all-out side is charged its full quota.
+ * squadSizes ({ matchId: { teamId: players } }) tells when a small side is all out.
+ * points = basePoints + bonusPoints; `matches` lists what each match gave.
  */
 export function computeStandings({
   teams = [],
@@ -211,11 +251,14 @@ export function computeStandings({
   inningsByMatch = {},
   eventsByInnings = {},
   rules = {},
+  squadSizes = {},
   defaultOvers = 20,
 } = {}) {
   const pointsWin = Number(rules.points_win ?? rules.pointsWin ?? 2);
   const pointsTie = Number(rules.points_tie ?? rules.pointsTie ?? 1);
   const pointsNoResult = Number(rules.points_no_result ?? rules.pointsNoResult ?? 1);
+  const pointsLoss = Number(rules.points_loss ?? rules.pointsLoss ?? 0);
+  const winnerBonus = rules.bonus_enabled ?? rules.bonusEnabled ? Number(rules.bonus_points ?? rules.bonusPoints ?? 1) : 0;
   const tieBreak = Array.isArray(rules.tie_break_order)
     ? rules.tie_break_order
     : Array.isArray(rules.tieBreakOrder)
@@ -229,6 +272,19 @@ export function computeStandings({
       table.set(teamId, emptyRow({ id: teamId, name: teamId, short_name: '' }));
     }
     return table.get(teamId);
+  };
+  const credit = (fixture, row, other, result, base, bonus = 0) => {
+    row.basePoints += base;
+    row.bonusPoints += bonus;
+    row.points += base + bonus;
+    row.matches.push({ fixtureId: fixture.id, opponentName: other.teamName, result, base, bonus });
+  };
+  const creditWin = (fixture, winner, loser) => {
+    winner.won += 1;
+    loser.lost += 1;
+    const eligible = fixture.bonus_eligible ?? fixture.bonusEligible;
+    credit(fixture, winner, loser, 'won', pointsWin, eligible ? winnerBonus : 0);
+    credit(fixture, loser, winner, 'lost', pointsLoss);
   };
 
   for (const fixture of fixtures || []) {
@@ -249,8 +305,8 @@ export function computeStandings({
       rowB.played += 1;
       rowA.noResult += 1;
       rowB.noResult += 1;
-      rowA.points += pointsNoResult;
-      rowB.points += pointsNoResult;
+      credit(fixture, rowA, rowB, 'no_result', pointsNoResult);
+      credit(fixture, rowB, rowA, 'no_result', pointsNoResult);
       continue;
     }
     if (status !== 'completed' && !(match?.status === 'completed')) continue;
@@ -271,7 +327,8 @@ export function computeStandings({
       for (const { innings: inn, score } of scores) {
         const bat = ensure(inn.batting_team_id);
         const bowl = ensure(inn.bowling_team_id);
-        const allOut = Number(score.wickets) >= 10;
+        const squad = Number(squadSizes[match.id]?.[inn.batting_team_id] || 0);
+        const allOut = Number(score.wickets) >= (squad >= 2 ? Math.min(10, squad - 1) : 10);
         const balls = allOut ? oversLimit * 6 : Number(score.legalBalls || 0);
         bat.runsFor += Number(score.runs || 0);
         bat.ballsFor += balls;
@@ -292,6 +349,9 @@ export function computeStandings({
         // Only one innings recorded: only trust an explicit fixture winner.
         tie = !winner;
       }
+    } else {
+      // Result entered by the organiser without scoring.
+      tie = !winner;
     }
 
     rowA.played += 1;
@@ -299,16 +359,12 @@ export function computeStandings({
     if (tie) {
       rowA.tied += 1;
       rowB.tied += 1;
-      rowA.points += pointsTie;
-      rowB.points += pointsTie;
+      credit(fixture, rowA, rowB, 'tied', pointsTie);
+      credit(fixture, rowB, rowA, 'tied', pointsTie);
     } else if (winner === teamA) {
-      rowA.won += 1;
-      rowB.lost += 1;
-      rowA.points += pointsWin;
+      creditWin(fixture, rowA, rowB);
     } else if (winner === teamB) {
-      rowB.won += 1;
-      rowA.lost += 1;
-      rowB.points += pointsWin;
+      creditWin(fixture, rowB, rowA);
     }
   }
 

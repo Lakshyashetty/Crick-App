@@ -33,6 +33,15 @@ export function verifyDeviceToken(token) {
   return payload;
 }
 
+/** A signed-in person: an app session, or an older 30-day login. */
+export function verifyUserToken(token) {
+  const payload = jwt.verify(token, JWT_SECRET);
+  if (!payload.sub || (payload.typ !== undefined && payload.typ !== 'access')) {
+    throw new Error('invalid user token');
+  }
+  return payload;
+}
+
 export function newRefreshToken() {
   return randomBytes(32).toString('hex');
 }

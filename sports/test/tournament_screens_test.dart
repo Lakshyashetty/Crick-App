@@ -125,7 +125,12 @@ void main() {
     ]) {
       expect(find.text(tab), findsOneWidget, reason: tab);
     }
-    expect(find.text('Schedule'), findsOneWidget);
+    // Organiser buttons stay hidden from everyone else.
+    expect(find.text('Schedule'), findsNothing);
+    expect(
+      find.text('Matches will show up here once the organiser adds them.'),
+      findsOneWidget,
+    );
   });
 
   testWidgets('detail tabs open without overflow at 320px', (tester) async {

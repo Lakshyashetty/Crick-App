@@ -65,10 +65,18 @@
   const params = new URLSearchParams(location.search);
   const parts = location.pathname.split('/').filter(Boolean);
   const tournamentId = params.get('id') || (parts[0] === 't' ? parts[1] : '');
-  const state = { tournament: null, token: localStorage.getItem(TOKEN_KEY) || '', refresh: localStorage.getItem(REFRESH_KEY) || '', user: null, challenge: null, teams: [], selectedTeamId: '', teamDetail: null, resendTimer: null };
+  const state = { tournament: null, token: localStorage.getItem(TOKEN_KEY) || '', refresh: localStorage.getItem(REFRESH_KEY) || '', user: null, challenge: null, teams: [], selectedTeamId: '', teamDetail: null, resendTimer: null, announcements: [], publicTeams: [], rules: null };
 
   const $ = (id) => document.getElementById(id);
   const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  function roleLabel(role) {
+    const key = String(role || '').toLowerCase().replace(/[_-]/g, '');
+    if (key === 'batter' || key === 'batsman') return 'Batter';
+    if (key === 'bowler') return 'Bowler';
+    if (key === 'allrounder') return 'All-rounder';
+    if (key === 'wicketkeeper' || key === 'keeper') return 'Wicket-keeper';
+    return role ? String(role).charAt(0).toUpperCase() + String(role).slice(1) : 'Player';
+  }
 
   function saveSession(payload) {
     state.token = payload.accessToken || state.token;
@@ -146,8 +154,17 @@
 
   async function loadTournament() {
     try {
-      const data = await rawApi('GET', `/tournaments/${encodeURIComponent(tournamentId)}`, { token: '' });
+      const idPart = `/tournaments/${encodeURIComponent(tournamentId)}`;
+      const [data, announcements, teams, rules] = await Promise.all([
+        rawApi('GET', idPart, { token: '' }),
+        rawApi('GET', `${idPart}/announcements`, { token: '' }).catch(() => ({ items: [] })),
+        rawApi('GET', `${idPart}/teams`, { token: '' }).catch(() => ({ items: [] })),
+        rawApi('GET', `${idPart}/rules`, { token: '' }).catch(() => ({ rules: null })),
+      ]);
       state.tournament = data.tournament;
+      state.announcements = Array.isArray(announcements.items) ? announcements.items : [];
+      state.publicTeams = Array.isArray(teams.items) ? teams.items : [];
+      state.rules = rules.rules || null;
       renderTournament();
     } catch (err) {
       $('tournament-body').innerHTML = `<p class="error">${esc(err.code === 'NOT_FOUND' ? 'This tournament is not available.' : err.message)}</p>`;
@@ -166,6 +183,28 @@
     const dates = t.startDate || t.endDate
       ? `${dateText(t.startDate)}${t.endDate && t.endDate !== t.startDate ? ` – ${dateText(t.endDate)}` : ''}`
       : 'Dates to be announced';
+    const categoryLabel = (value) => String(value || 'general').split('_').map((w) => w ? w[0].toUpperCase() + w.slice(1) : w).join(' ');
+    const announcementsHtml = state.announcements.length
+      ? state.announcements.map((a) => `
+          <div class="fact" style="margin-top:8px;display:block">
+            <div class="row" style="justify-content:space-between">
+              <b>${a.pinned ? '📌 ' : ''}${esc(a.title)}</b>
+              <span class="pill">${esc(categoryLabel(a.category))}</span>
+            </div>
+            <p style="margin:6px 0 4px">${esc(a.message)}</p>
+            <span class="muted small">${esc(a.createdByName || 'Tournament organiser')} · ${esc(dateText(a.publishedAt || a.createdAt))}</span>
+          </div>`).join('')
+      : '<p class="muted small">No announcements published yet.</p>';
+    const teamsHtml = state.publicTeams.length
+      ? state.publicTeams.map((entry) => `
+          <div class="fact" style="margin-top:8px;display:block">
+            <b>${esc(entry.team?.name || 'Team')}</b>
+            <div class="muted small" style="margin-top:4px">${esc((entry.roster || []).map((p) => `${p.name}${p.role ? ` (${roleLabel(p.role)})` : ''}`).join(', ') || 'Squad to be announced')}</div>
+          </div>`).join('')
+      : '<p class="muted small">Approved teams will appear here after the organiser reviews registrations.</p>';
+    const rulesHtml = state.rules
+      ? `<p class="muted small">Win ${esc(state.rules.pointsWin)} pts · Tie ${esc(state.rules.pointsTie)} pts · No result ${esc(state.rules.pointsNoResult)} pts · Loss ${esc(state.rules.pointsLoss)} pts</p>`
+      : '';
     $('tournament-body').innerHTML = `
       <div class="row" style="justify-content:space-between">
         <div>
@@ -180,7 +219,13 @@
         <div class="fact"><span class="muted small">Pitch</span><b>${esc(t.pitchType || '—')}</b></div>
         <div class="fact"><span class="muted small">Approved / slots</span><b>${esc(String(t.approvedCount ?? 0))} approved · ${esc(slots)}</b></div>
       </div>
-      <p class="muted small" style="margin-top:14px">Organiser contact is shared with registered teams. Team registration uses WhatsApp verification — no password needed.</p>`;
+      <p class="muted small" style="margin-top:14px">Organiser contact is shared with registered teams. Team registration uses WhatsApp verification — no password needed.</p>
+      <h2 style="margin-top:22px">Announcements</h2>
+      ${announcementsHtml}
+      <h2 style="margin-top:22px">Teams & squads</h2>
+      ${teamsHtml}
+      <h2 style="margin-top:22px">Points rules</h2>
+      ${rulesHtml || '<p class="muted small">Standard points rules apply.</p>'}`;
   }
 
   /* ---------------------------------------------------------------- auth */
@@ -304,8 +349,9 @@
       <h2>Complete your profile</h2>
       <p class="muted small">Required once before you can register teams.</p>
       <form id="onboard-form">
-        <label class="field">Full name <input id="ob-name" maxlength="80" required value="${esc(state.user.name && state.user.name !== 'Player' ? state.user.name : '')}" /></label>
+        <label class="field">Full name <input id="ob-name" maxlength="80" autocomplete="name" required value="${esc(state.user.name && state.user.name !== 'Player' ? state.user.name : '')}" /></label>
         <label class="field">Username <input id="ob-username" maxlength="24" required value="${esc(suggested)}" /></label>
+        <label class="field">Email * <input id="ob-email" type="email" maxlength="120" autocomplete="email" required value="${esc(/@phone\.actiscore\.local$/i.test(state.user.email || '') ? '' : state.user.email || '')}" /></label>
         <label class="row small" style="margin:8px 0 12px"><input type="checkbox" id="ob-terms" style="width:auto" required /> I agree to the Terms of use and Privacy policy (v1).</label>
         <button class="primary" type="submit" id="ob-btn">Save and continue</button>
         <div id="auth-error" class="error"></div>
@@ -317,7 +363,7 @@
       const btn = $('ob-btn');
       btn.disabled = true;
       try {
-        const payload = await api('POST', '/auth/onboarding', { body: { name: $('ob-name').value.trim(), username: $('ob-username').value.trim().toLowerCase(), termsVersion: 'v1' } });
+        const payload = await api('POST', '/auth/onboarding', { body: { name: $('ob-name').value.trim(), username: $('ob-username').value.trim().toLowerCase(), email: $('ob-email').value.trim(), termsVersion: 'v1' } });
         state.user = payload.user;
         localStorage.setItem(USER_KEY, JSON.stringify(state.user));
         renderAuth();
@@ -337,6 +383,40 @@
     } catch {
       state.teams = [];
     }
+  }
+
+  // Next step after an entry: complete squads go to the organiser, others get
+  // one personal registration link per missing player.
+  async function renderSubmitted(t, reg) {
+    const box = $('reg-success');
+    const missing = reg.playersRequired ? (reg.roster || []).filter((p) => !p.registered).length : 0;
+    if (!missing) {
+      box.innerHTML = reg.status === 'waitlisted'
+        ? '<div class="ok" style="margin-top:14px"><strong>Your team is on the waiting list.</strong> The tournament is full. Your team moves up when a slot opens.</div>'
+        : '<div class="ok" style="margin-top:14px"><strong>Registration submitted.</strong> The organiser will review your squad.</div>';
+      return;
+    }
+    let items = [];
+    try {
+      const data = await api('POST', `/tournaments/${encodeURIComponent(t.id)}/registrations/${encodeURIComponent(reg.id)}/player-links`, { body: {} });
+      items = data.items || [];
+    } catch (err) {
+      items = [];
+    }
+    box.innerHTML = `<div class="ok" style="margin-top:14px"><strong>Your team is on the waiting list.</strong> ${missing} player${missing === 1 ? '' : 's'} still need${missing === 1 ? 's' : ''} to register on ActiScore. Send each player their own link. Your entry goes to the organiser once everyone has joined.</div>
+      ${items.map((item, i) => `<div class="player"><span>${esc(item.name)}</span><button type="button" data-link="${i}">Copy link</button></div>`).join('')}
+      ${items.length ? '' : '<p class="muted small">Open this tournament in the ActiScore app to get the links.</p>'}`;
+    box.querySelectorAll('[data-link]').forEach((button) => {
+      button.onclick = async () => {
+        const item = items[Number(button.dataset.link)];
+        try {
+          await navigator.clipboard.writeText(`${item.name}, please register on ActiScore to play in ${t.name}: ${item.inviteUrl}`);
+          button.textContent = 'Copied';
+        } catch (err) {
+          window.prompt('Copy this link', item.inviteUrl);
+        }
+      };
+    });
   }
 
   async function renderRegister(message = '') {
@@ -363,7 +443,7 @@
             <span class="muted small">${players.length} player${players.length === 1 ? '' : 's'}</span>
           </div>
           <div style="margin:8px 0 12px">
-            ${players.length ? players.map((p) => `<div class="player"><span>${esc(p.name)}</span><span class="muted small">${esc(p.role)}</span></div>`).join('') : '<p class="muted small">No players yet. Add at least 2 players to register.</p>'}
+            ${players.length ? players.map((p) => `<div class="player"><span>${esc(p.name)}</span><span class="muted small">${esc(roleLabel(p.role))}</span></div>`).join('') : '<p class="muted small">No players yet. Add at least 2 players to register.</p>'}
           </div>
           <form id="player-form" class="row" style="align-items:flex-end">
             <label class="field grow">Add player name <input id="player-name" maxlength="80" placeholder="Player name" /></label>
@@ -375,7 +455,7 @@
           <div id="reg-error" class="error"></div>
           <div style="margin-top:14px">
             <button class="primary" id="register-team-btn" ${players.length < 2 ? 'disabled' : ''}>Submit registration</button>
-            <span class="muted small">${players.length < 2 ? 'Add at least 2 players first.' : 'The organiser reviews and approves your squad.'}</span>
+            <span class="muted small">${players.length < 2 ? 'Add at least 2 players first.' : 'Every player needs an ActiScore account. You get a link for each player who has not registered yet.'}</span>
           </div>
         </div>`;
     }
@@ -455,7 +535,7 @@
           registerBtn.textContent = 'Submitting…';
           try {
             const payload = await api('POST', `/tournaments/${encodeURIComponent(t.id)}/registrations`, { body: { teamId: state.selectedTeamId } });
-            $('reg-success').innerHTML = `<div class="ok" style="margin-top:14px"><strong>Registration submitted.</strong> Status: ${esc(payload.registration.status)}. The organiser will review your squad.</div>`;
+            await renderSubmitted(t, payload.registration);
             registerBtn.textContent = 'Submitted';
           } catch (err) {
             errEl.textContent = err.code === 'ALREADY_REGISTERED' ? 'This team already has an active registration.' : err.message;

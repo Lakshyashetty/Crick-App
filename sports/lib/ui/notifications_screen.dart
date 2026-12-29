@@ -1,9 +1,80 @@
 import 'package:flutter/material.dart';
 
 import '../data/discovery_api.dart';
+import '../data/tournament_api.dart';
+import '../data/v1_auth_retry.dart';
 import '../state/app_state.dart';
 import 'discover_screen.dart';
+import 'public_tournament_screen.dart';
+import 'registration_status_screen.dart';
+import 'tournament_detail_screen.dart';
 import 'widgets.dart';
+
+bool isRegistrationUpdate(SocialNotification item) =>
+    item.type.startsWith('tournament.registration_') &&
+    (item.entityId ?? '').isNotEmpty;
+
+/// New schedule, changed match time or match reminder for a captain.
+bool isScheduleUpdate(SocialNotification item) =>
+    const {
+      'tournament.fixtures_published',
+      'tournament.fixture_changed',
+      'match.reminder_due',
+    }.contains(item.type) &&
+    item.title.isNotEmpty &&
+    (item.entityId ?? '').isNotEmpty;
+
+bool isTournamentUpdate(SocialNotification item) =>
+    isRegistrationUpdate(item) || isScheduleUpdate(item);
+
+/// Opens the next step for a team entry update: the entry itself for the
+/// captain, the tournament for the organiser.
+Future<void> openRegistrationUpdate(
+  BuildContext context,
+  SocialNotification item,
+) async {
+  final tournamentId = item.entityId ?? '';
+  final navigator = Navigator.of(context);
+  if (isScheduleUpdate(item)) {
+    await navigator.push(
+      MaterialPageRoute(
+        builder: (_) => PublicTournamentScreen(
+          tournamentId: tournamentId,
+          initialTab: 'fixtures',
+        ),
+      ),
+    );
+    return;
+  }
+  if (item.type != 'tournament.registration_submitted') {
+    await navigator.push(
+      MaterialPageRoute(
+        builder: (_) => RegistrationStatusScreen(tournamentId: tournamentId),
+      ),
+    );
+    return;
+  }
+  final messenger = ScaffoldMessenger.of(context);
+  try {
+    final tournament = await withV1AuthRetry(
+      AppScope.of(context),
+      (token) => TournamentApi().get(token, tournamentId),
+    );
+    if (!navigator.mounted) return;
+    await navigator.push(
+      MaterialPageRoute(
+        builder: (_) => TournamentDetailScreen(
+          tournament: tournament,
+          initialTab: 'Registrations',
+        ),
+      ),
+    );
+  } catch (_) {
+    messenger.showSnackBar(
+      const SnackBar(content: Text('Could not open this tournament.')),
+    );
+  }
+}
 
 class NotificationsScreen extends StatefulWidget {
   const NotificationsScreen({super.key});
@@ -54,6 +125,10 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
       });
     }
   }
+
+  Future<void> _open(SocialNotification item) => isTournamentUpdate(item)
+      ? openRegistrationUpdate(context, item)
+      : _openActor(item);
 
   Future<void> _openActor(SocialNotification item) async {
     final token = _token;
@@ -147,7 +222,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                           borderRadius: BorderRadius.circular(14),
                           child: InkWell(
                             borderRadius: BorderRadius.circular(14),
-                            onTap: () => _openActor(item),
+                            onTap: () => _open(item),
                             child: Padding(
                               padding: const EdgeInsets.all(12),
                               child: Row(
@@ -179,6 +254,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                                         Text(
                                           isFollow
                                               ? '${item.actorName} started following you'
+                                              : item.title.isNotEmpty
+                                              ? item.title
                                               : 'New cricket update',
                                           style: const TextStyle(
                                             fontSize: 12.5,
@@ -187,7 +264,9 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                                         ),
                                         if (!isFollow)
                                           Text(
-                                            item.actorName,
+                                            item.message.isNotEmpty
+                                                ? item.message
+                                                : item.actorName,
                                             style: TextStyle(
                                               fontSize: 10.5,
                                               color: scheme.onSurfaceVariant,

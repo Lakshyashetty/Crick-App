@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { computeInnings } from '../score.js';
 import { ApiError, validateInt } from './http.js';
+import { currentScorer, matchAccess } from './matchAccess.js';
 import { isAdmin } from './policy.js';
 
 const EXTRA_ALIASES = {
@@ -153,22 +154,49 @@ export function createScoringService({ store, env = process.env, now = () => Dat
     return run;
   }
 
-  async function acquireLease({ matchId, user, ttlSeconds }) {
+  /**
+   * [deviceId] is sent by the app: one phone at a time, even for one account.
+   * [takeOver] moves a match that somebody else is scoring right now.
+   */
+  async function acquireLease({ matchId, user, ttlSeconds, deviceId = null, takeOver = false }) {
+    const match = await store.getMatch(matchId);
+    if (!match) throw ApiError.notFound('Match not found');
+    const access = await matchAccess({ store, user, match });
+    if (!access.canScore) {
+      throw ApiError.forbidden('Only the organiser and their scorers can score this match.');
+    }
+    if (deviceId && ['completed', 'abandoned'].includes(match.status)) {
+      throw ApiError.conflict('MATCH_FINISHED', 'This match has finished.');
+    }
+    const mayTakeOver =
+      Boolean(takeOver) &&
+      (access.canManage || (await store.getScorerLease(matchId))?.scorer_user_id === user.sub);
     const ttl = Math.min(3600, Math.max(60, Number(ttlSeconds) || Number(env.SCORER_LEASE_SECONDS) || 300));
     const result = await store.acquireScorerLease({
       matchId,
       userId: user.sub,
       ttlMs: ttl * 1000,
       timestamp: now(),
+      deviceId,
+      force: mayTakeOver,
     });
     if (result.error === 'MATCH_NOT_FOUND') throw ApiError.notFound('Match not found');
     if (result.held) {
-      throw ApiError.conflict('LEASE_HELD', 'Another scorer holds the active lease', {
-        leaseExpiresAt: result.leaseExpiresAt,
-        epoch: result.epoch,
-      });
+      const mine = result.scorerUserId === user.sub;
+      const name = mine ? '' : (await store.findUserById(result.scorerUserId))?.name || 'Another scorer';
+      throw ApiError.conflict(
+        'LEASE_HELD',
+        mine ? 'You are scoring this match on another phone.' : `${name} is scoring this match.`,
+        {
+          leaseExpiresAt: result.leaseExpiresAt,
+          epoch: result.epoch,
+          scorerName: name,
+          canTakeOver: access.canManage || mine,
+        },
+      );
     }
-    return { lease: result.lease, revision: Number(result.revision || 0) };
+    currentScorer.clear(matchId);
+    return { lease: result.lease, revision: Number(result.revision || 0), resumed: Boolean(result.resumed) };
   }
 
   async function releaseLease({ matchId, user }) {
@@ -468,6 +496,10 @@ export function createScoringService({ store, env = process.env, now = () => Dat
     const targetId = toUserId ? String(toUserId) : user.sub;
     const target = await store.findUserById(targetId);
     if (!target) throw ApiError.notFound('Target user not found');
+    const match = await store.getMatch(matchId);
+    if (!(await matchAccess({ store, user: { sub: targetId }, match })).canScore) {
+      throw ApiError.forbidden('That person cannot score this match. Add them as a scorer first.');
+    }
     const ttl = Math.min(3600, Math.max(60, Number(ttlSeconds) || Number(env.SCORER_LEASE_SECONDS) || 300));
     const timestamp = now();
     await store.releaseScorerLease({ matchId, userId: lease.scorer_user_id, timestamp });

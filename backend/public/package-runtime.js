@@ -9,6 +9,8 @@
   api.currentGraphic = api.currentGraphic || api.graphic || 'scoreboard';
   api.data = api.data || {};
   api.ready = false;
+  // The tournament points table from the server; null until it has loaded once.
+  api.pointsTable = api.pointsTable || null;
   api.on = (name, fn) => window.addEventListener(`broadcast:${name}`, (event) => fn(event.detail));
   api.emit = (name, detail) => window.dispatchEvent(new CustomEvent(`broadcast:${name}`, { detail }));
   api.trigger = (name, detail) => api.emit(name, detail);
@@ -253,6 +255,164 @@
     };
   };
 
+  // Puts the real points table into the view (points rows and both teams'
+  // stats). A match outside a tournament gets an empty table, never the
+  // package's sample teams.
+  function applyPointsView(view, data) {
+    const table = api.pointsTable;
+    if (!table) return;
+    const rows = Array.isArray(table.rows) ? table.rows : [];
+    const teamA = data.teamA || {};
+    const teamB = data.teamB || {};
+    const colorFor = (id) => {
+      if (id && id === teamA.id) return hexColor(teamA.color, '#00e5ff');
+      if (id && id === teamB.id) return hexColor(teamB.color, '#ff7a1a');
+      return '#8a94a6';
+    };
+    view.points = rows.map((row, index) => ({
+      position: row.position ?? index + 1,
+      team: String(row.shortName || row.teamName || '—').toUpperCase(),
+      fullName: row.teamName || row.shortName || '',
+      color: colorFor(row.teamId),
+      played: row.played ?? 0,
+      won: row.won ?? 0,
+      lost: row.lost ?? 0,
+      noResult: row.noResult ?? 0,
+      points: row.points ?? 0,
+      nrr: row.nrrText ?? '+0.000',
+      qualified: '',
+    }));
+    const statFor = (id) => {
+      const row = id ? rows.find((r) => r.teamId === id) : null;
+      return {
+        points: row?.points ?? 0,
+        won: row?.won ?? 0,
+        lost: row?.lost ?? 0,
+        nrr: row?.nrrText ?? '+0.000',
+        played: row?.played ?? 0,
+      };
+    };
+    view.homeStats = statFor(teamA.id);
+    view.awayStats = statFor(teamB.id);
+  }
+
+  const EVENT_TEXT = {
+    four: { type: 'FOUR', title: 'FOUR', kicker: 'BOUNDARY · 4 RUNS', subtitle: 'Four runs' },
+    six: { type: 'SIX', title: 'SIX', kicker: 'MAXIMUM · 6 RUNS', subtitle: 'Six runs' },
+    wicket: { type: 'WICKET', title: 'WICKET', kicker: 'WICKET', subtitle: 'Wicket' },
+  };
+
+  // The package's FOUR / SIX / WICKET graphics read view.event. Fill it from
+  // the real last ball, so they never show the package's sample player.
+  function applyEventView(view, data, battingView) {
+    const ball = data.lastBall;
+    const text = ball && EVENT_TEXT[ball.kind];
+    if (!text) return;
+    const score = data.score || {};
+    const player = ball.kind === 'wicket' ? ball.dismissed || ball.batter : ball.batter;
+    view.event = {
+      ...(view.event || {}),
+      ...text,
+      subtitle: ball.kind === 'wicket' && player ? `${player} is out` : text.subtitle,
+      player: player || '—',
+      detail: `${battingView.short} · ${score.runs ?? 0}/${score.wickets ?? 0} (${score.overs ?? '0.0'})`,
+      at: new Date().toISOString(),
+    };
+  }
+
+  // Shows the package's own event-four / event-six / event-wicket graphic
+  // once per new ball, then goes back to the scoreboard. Packages without
+  // that graphic are left alone. Old balls, undo and corrections are never
+  // shown again.
+  let eventSeen = null;
+  const eventShown = [];
+  let eventTimer = null;
+  let eventPlaying = null;
+  function autoEvent(data) {
+    const ball = data && data.lastBall;
+    const seen = {
+      matchId: data && data.matchId,
+      innings: Number((data && data.inningsNumber) || 1),
+      number: Number((ball && ball.number) || 0),
+      id: ball && ball.id ? String(ball.id) : '',
+      kind: (ball && ball.kind) || '',
+    };
+    const before = eventSeen;
+    if (data && (data.lastBall !== undefined || data.inningsNumber !== undefined)) eventSeen = seen;
+    // The ball on screen was undone: back to the scoreboard at once.
+    if (eventPlaying && (seen.innings < eventPlaying.innings || (seen.innings === eventPlaying.innings && seen.number < eventPlaying.number))) {
+      clearTimeout(eventTimer);
+      eventTimer = null;
+      const back = eventPlaying.back;
+      eventPlaying = null;
+      if (String(api.currentGraphic || '').startsWith('event-')) setGraphic(back);
+    }
+    if (!before || before.matchId !== seen.matchId || !ball || !EVENT_TEXT[ball.kind]) return;
+    // A later ball, or a new ball in the place of an undone one when the
+    // undo itself never reached this screen.
+    const sameInnings = seen.innings === before.innings;
+    const replaced = sameInnings && seen.number === before.number && seen.id && seen.id !== before.id;
+    const newer = seen.innings > before.innings || (sameInnings && seen.number > before.number) || replaced;
+    if (!newer) return;
+    const id = ball.id ? String(ball.id) : `${seen.innings}:${seen.number}`;
+    if (eventShown.includes(id)) return;
+    eventShown.push(id);
+    if (eventShown.length > 50) eventShown.shift();
+    if (externalReplay || replayTimer) return;
+    const key = `event-${ball.kind}`;
+    const meta = themeGraphics().find((g) => g && g.key === key);
+    if (!meta) return;
+    const back = api.currentGraphic && !String(api.currentGraphic).startsWith('event-') && api.currentGraphic !== 'replay'
+      ? api.currentGraphic
+      : persistentBaseKey();
+    setGraphic(key);
+    eventPlaying = { innings: seen.innings, number: seen.number, back };
+    clearTimeout(eventTimer);
+    const hold = Math.max(2500, Math.min(8000, (Number(meta.duration) || 0) * 1000 || 4000));
+    eventTimer = setTimeout(() => {
+      eventTimer = null;
+      eventPlaying = null;
+      if (api.currentGraphic === key) setGraphic(back);
+    }, hold);
+  }
+
+  const pointsSignature = () => {
+    const rows = api.pointsTable && Array.isArray(api.pointsTable.rows) ? api.pointsTable.rows : null;
+    if (!rows) return '';
+    return rows.map((r) => [r.teamId, r.points, r.played, r.won, r.lost, r.noResult, r.nrrText].join(':')).join('|') || 'empty';
+  };
+
+  let pointsLoading = false;
+  let pointsAgain = false;
+  // Fetches the points table again. Calls that come while one is running are
+  // merged into one more fetch, so a burst of changes costs two requests.
+  async function loadPoints() {
+    if (!matchId) return;
+    if (pointsLoading) {
+      pointsAgain = true;
+      return;
+    }
+    pointsLoading = true;
+    try {
+      do {
+        pointsAgain = false;
+        try {
+          const res = await fetch(`/api/v1/matches/${encodeURIComponent(matchId)}/points-table`, { cache: 'no-store' });
+          if (res.ok) {
+            const body = await res.json();
+            if (body && Array.isArray(body.rows)) api.pointsTable = body;
+          }
+        } catch {
+          // Keep the last table; the next change or the timer tries again.
+        }
+      } while (pointsAgain);
+    } finally {
+      pointsLoading = false;
+    }
+    if (window.CMS_RENDERER) applyCms(api.data || {});
+    api.emit('points', api.pointsTable);
+  }
+
   // Maps the ActiScore live payload into the Cricket Motion Studio view contract.
   // Imported Neon Strike graphics read these fields through {tokens}.
   function applyCms(data) {
@@ -384,13 +544,16 @@
         teamColor: battingView.color,
       },
     });
+    applyPointsView(view, data);
+    applyEventView(view, data, battingView);
 
     const signature = JSON.stringify([
       score.runs, score.wickets, score.overs, data.target, batters[0]?.runs, batters[0]?.balls,
       batters[0]?.onStrike, batters[1]?.runs, bowler?.overs, bowler?.runs, bowler?.wickets,
       Array.isArray(data.thisOver) ? data.thisOver.join('|') : '',
       Array.isArray(data.rowBatters) ? data.rowBatters.map((b) => `${b.id}:${b.onStrike ? 1 : 0}`).join('|') : '',
-      data.resultText || '', data.status || '',
+      data.resultText || '', data.status || '', pointsSignature(),
+      data.lastBall ? `${data.lastBall.id}:${data.lastBall.number}` : '',
     ]);
     if (api.cmsSignature === signature) return;
     api.cmsSignature = signature;
@@ -468,6 +631,7 @@
     }
   });
 
+  let lastStatus = '';
   function apply(raw) {
     if (!raw || typeof raw !== 'object') return;
     const data = enrich(raw);
@@ -480,12 +644,16 @@
     if (hasTeam || hasScore) {
       document.documentElement.classList.remove('crikapp-booting');
     }
+    const status = String(data.status || '').toLowerCase();
+    if (lastStatus && status && status !== lastStatus && matchId) loadPoints();
+    if (status) lastStatus = status;
     api.data = data;
     try {
       if (typeof api.update === 'function') api.update(data);
       if (typeof window.updateScore === 'function') window.updateScore(data);
       if (typeof api.render === 'function') api.render(data);
       if (window.CMS_RENDERER) applyCms(data);
+      if (window.CMS_RENDERER) autoEvent(data);
       api.emit('update', data);
     } catch (err) {
       console.error('[BroadcastGraphics] update failed', err);
@@ -532,7 +700,17 @@
     if (document.body) ensureTeamIntro();
     if (!matchId) return;
 
+    setInterval(loadPoints, 120000);
+    connect();
+  }
+
+  // The live stream of this match: every ball and every on-air control.
+  function connect() {
     const source = new EventSource(`/api/matches/${encodeURIComponent(matchId)}/stream`);
+    // The points table: on every (re)connect, whenever the server says it
+    // changed, and every two minutes in case a change was missed.
+    source.addEventListener('hello', () => loadPoints());
+    source.addEventListener('points', () => loadPoints());
     source.addEventListener('hello', (event) => {
       try { apply(JSON.parse(event.data)); } catch {}
     });
@@ -597,7 +775,10 @@
     });
     source.addEventListener('team-intro-hide', hideTeamIntro);
     source.onerror = () => {
-      // EventSource reconnects automatically; the package keeps its last state.
+      // A dropped stream is retried by the browser, but an error answer (the
+      // server restarting, the match not saved yet) closes it for good. Then
+      // open a new one shortly, so the package never needs a page refresh.
+      if (source.readyState === EventSource.CLOSED) setTimeout(connect, 3000);
     };
   }
 

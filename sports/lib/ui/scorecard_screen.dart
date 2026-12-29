@@ -8,6 +8,7 @@ import '../domain/scoring_engine.dart';
 import '../state/app_state.dart';
 import 'skeletons.dart';
 import 'mvp_breakdown_sheet.dart';
+import 'partnership_section.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
@@ -121,6 +122,8 @@ class _ScorecardScreenState extends State<ScorecardScreen> {
         appBar: AppBar(
           title: const Text('Scorecard'),
           bottom: const TabBar(
+            isScrollable: true,
+            tabAlignment: TabAlignment.start,
             tabs: [
               Tab(text: 'Scorecard'),
               Tab(text: 'Commentary'),
@@ -196,8 +199,10 @@ class _ScorecardScreenState extends State<ScorecardScreen> {
 
   Widget _mvpCard(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final potm = _mvp.playerOfMatch;
-    final fighter = _mvp.fighterOfMatch;
+    // Awards are given once the match is over.
+    final finished = _match?.status == MatchStatus.completed;
+    final potm = finished ? _mvp.playerOfMatch : null;
+    final fighter = finished ? _mvp.fighterOfMatch : null;
     final top = _mvp.players.take(5).toList();
     return Container(
       padding: const EdgeInsets.all(14),
@@ -393,10 +398,14 @@ class _ScorecardScreenState extends State<ScorecardScreen> {
               '${_team(view.innings.battingTeamId)?.name ?? 'Innings'} innings',
         ),
       );
+      // Balls are numbered in the order they were bowled, newest shown first.
       var legal = 0;
-      for (final e in view.events.reversed) {
+      final numbered = <(String, BallEvent)>[];
+      for (final e in view.events) {
+        numbered.add(('${legal ~/ 6}.${legal % 6 + 1}', e));
         if (e.isLegalDelivery) legal++;
-        final overLabel = '${legal ~/ 6}.${legal % 6 == 0 ? 6 : legal % 6}';
+      }
+      for (final (overLabel, e) in numbered.reversed) {
         rows.add(
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 6),
@@ -596,6 +605,17 @@ class _ScorecardScreenState extends State<ScorecardScreen> {
                 )
                 .toList(),
           ),
+        for (final inningsView in _innings) ...[
+          const SizedBox(height: 20),
+          PartnershipSection(
+            title: _innings.length == 1
+                ? 'Partnerships'
+                : 'Partnerships · '
+                      '${_team(inningsView.innings.battingTeamId)?.name ?? 'Team'}',
+            partnerships: inningsView.state.partnerships,
+            nameOf: _name,
+          ),
+        ],
       ],
     );
   }

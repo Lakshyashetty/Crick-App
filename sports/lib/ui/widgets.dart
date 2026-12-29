@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../data/models.dart';
+import '../data/scoring_lock.dart';
 import '../domain/live_score.dart';
 import 'theme.dart';
 
@@ -85,7 +86,8 @@ class EmptyState extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
+        primary: false,
         padding: const EdgeInsets.all(32),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -370,11 +372,6 @@ class MatchCard extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
-                  Icon(
-                    Icons.more_horiz_rounded,
-                    size: 18,
-                    color: scheme.onSurfaceVariant,
-                  ),
                 ],
               ),
             ),
@@ -438,14 +435,19 @@ class MatchCard extends StatelessWidget {
                     color: scheme.primary,
                   ),
                   const SizedBox(width: 6),
-                  Text(
-                    live || match.status == MatchStatus.setup
-                        ? 'Continue scoring'
-                        : 'View scorecard',
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                      color: scheme.primary,
+                  ValueListenableBuilder(
+                    valueListenable: ScoringLock.mine,
+                    builder: (context, mine, _) => Text(
+                      completed
+                          ? 'View scorecard'
+                          : (mine?.contains(match.id) ?? false)
+                          ? (live ? 'Continue scoring' : 'Start scoring')
+                          : (live ? 'View live score' : 'View match'),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: scheme.primary,
+                      ),
                     ),
                   ),
                   const Spacer(),
@@ -811,5 +813,25 @@ class QuickActionTile extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+/// Human-friendly label for player role codes stored by the app/API.
+String playerRoleLabel(Object? rawRole) {
+  final role = (rawRole ?? '').toString().trim();
+  if (role.isEmpty) return 'Player';
+  switch (role.toLowerCase().replaceAll('_', '').replaceAll('-', '')) {
+    case 'batter':
+    case 'batsman':
+      return 'Batter';
+    case 'bowler':
+      return 'Bowler';
+    case 'allrounder':
+      return 'All-rounder';
+    case 'wicketkeeper':
+    case 'keeper':
+      return 'Wicket-keeper';
+    default:
+      return role[0].toUpperCase() + role.substring(1);
   }
 }

@@ -66,6 +66,47 @@ class FallOfWicket {
   final String playerId;
 }
 
+/// Runs added by one pair of batters between two wickets.
+class Partnership {
+  Partnership({required this.wicket, required this.startScore});
+
+  /// Which wicket this stand is for: 1 is the opening pair.
+  final int wicket;
+
+  /// Team score when the pair came together.
+  final int startScore;
+
+  /// The pair, in the order they were first seen together.
+  final List<String> batterIds = [];
+  final Map<String, int> batterRuns = {};
+  final Map<String, int> batterBalls = {};
+
+  /// Everything the team scored during the stand, extras included.
+  int runs = 0;
+
+  /// Legal deliveries, matching [InningsState.partnershipBalls].
+  int balls = 0;
+
+  /// Null while the pair has not been separated by a wicket.
+  String? dismissedPlayerId;
+  bool isBroken = false;
+
+  int get extras =>
+      runs - batterRuns.values.fold<int>(0, (sum, value) => sum + value);
+
+  double get runRate => balls == 0 ? 0 : runs / (balls / 6);
+
+  /// Adds the pair for a delivery. False when somebody new is at the crease
+  /// and this stand already has its two batters.
+  bool _accepts(String strikerId, String nonStrikerId) {
+    final fresh = <String>{strikerId, nonStrikerId}
+      ..removeWhere((id) => id.isEmpty || batterIds.contains(id));
+    if (batterIds.length + fresh.length > 2) return false;
+    batterIds.addAll(fresh);
+    return true;
+  }
+}
+
 class InningsState {
   InningsState({
     required this.innings,
@@ -90,6 +131,7 @@ class InningsState {
     required this.oversLimit,
     this.target,
     this.yetToBat = const [],
+    this.partnerships = const [],
   });
 
   final Innings innings;
@@ -114,6 +156,9 @@ class InningsState {
   final int oversLimit;
   final int? target;
   final List<String> yetToBat;
+
+  /// Every stand of the innings in order, the current one last.
+  final List<Partnership> partnerships;
 
   int get extrasTotal =>
       extrasWide + extrasNoBall + extrasBye + extrasLegBye + extrasPenalty;
@@ -141,6 +186,21 @@ class InningsState {
   BowlerStat? get currentBowler => bowlerId == null ? null : bowlers[bowlerId];
 }
 
+/// Balls of the over in progress. A finished over stays until the next ball.
+List<BallEvent> ballsOfThisOver(List<BallEvent> events) {
+  final over = <BallEvent>[];
+  var legal = 0;
+  for (final event in events) {
+    if (legal == 6) {
+      over.clear();
+      legal = 0;
+    }
+    over.add(event);
+    if (event.isLegalDelivery) legal++;
+  }
+  return over;
+}
+
 class ScoringEngine {
   const ScoringEngine();
 
@@ -161,6 +221,7 @@ class ScoringEngine {
     }
     final bowlers = <String, BowlerStat>{};
     final fow = <FallOfWicket>[];
+    final partnerships = <Partnership>[];
 
     var runs = 0;
     var wickets = 0;
@@ -175,9 +236,10 @@ class ScoringEngine {
     var isComplete = false;
     var completionReason = '';
 
-    // Runs conceded per over, for maiden calculation.
-    final overRuns = <int, int>{};
-    final overLegal = <int, int>{};
+    // Runs charged to the bowler of the current over, for maiden calculation.
+    var overConceded = 0;
+    var overBalls = 0;
+    var overBowlerId = '';
 
     String takeNextBatter() {
       while (nextBatter < battingOrder.length &&
@@ -212,6 +274,14 @@ class ScoringEngine {
         () => BowlerStat(playerId: e.bowlerId),
       );
 
+      // A maiden needs all six balls from one bowler.
+      if (e.bowlerId != overBowlerId) {
+        overBowlerId = e.bowlerId;
+        overConceded = 0;
+        overBalls = 0;
+      }
+      final concededBefore = bowler.runs;
+
       final isWide = e.extraType == ExtraType.wide;
       final isNoBall = e.extraType == ExtraType.noBall;
 
@@ -222,6 +292,23 @@ class ScoringEngine {
           : 0;
       final extras = e.extraRuns;
       final total = batRuns + extras;
+
+      // A wicket closes the stand; so does a batter being swapped without one.
+      var stand = partnerships.isEmpty ? null : partnerships.last;
+      if (stand == null ||
+          stand.isBroken ||
+          !stand._accepts(e.batterId, e.nonStrikerId)) {
+        stand = Partnership(wicket: wickets + 1, startScore: runs)
+          .._accepts(e.batterId, e.nonStrikerId);
+        partnerships.add(stand);
+      }
+      stand.runs += total;
+      stand.batterRuns[e.batterId] =
+          (stand.batterRuns[e.batterId] ?? 0) + batRuns;
+      if (!isWide) {
+        stand.batterBalls[e.batterId] =
+            (stand.batterBalls[e.batterId] ?? 0) + 1;
+      }
 
       runs += total;
       partnershipRuns += total;
@@ -262,18 +349,17 @@ class ScoringEngine {
         legalBalls += 1;
         bowler.balls += 1;
         partnershipBalls += 1;
-        final overIdx = (legalBalls - 1) ~/ 6;
-        overLegal[overIdx] = (overLegal[overIdx] ?? 0) + 1;
+        stand.balls += 1;
+        overBalls += 1;
       }
-      final curOver = legalBalls ~/ 6;
-      if (e.extraType != ExtraType.penalty) {
-        overRuns[curOver] = (overRuns[curOver] ?? 0) + total;
-      }
+      overConceded += bowler.runs - concededBefore;
 
       // Wicket.
       if (e.isWicket) {
         wickets += 1;
         final dismissedId = e.dismissedPlayerId ?? e.batterId;
+        stand.isBroken = true;
+        stand.dismissedPlayerId = dismissedId;
         final dismissed = batters[dismissedId];
         if (dismissed != null) {
           dismissed.isOut = true;
@@ -314,9 +400,9 @@ class ScoringEngine {
         final tmp = strikerId;
         strikerId = nonStrikerId;
         nonStrikerId = tmp;
-        if (overLegal[curOver] == 6 && (overRuns[curOver] ?? 0) == 0) {
-          if (bowler.balls >= 6) bowler.maidens += 1;
-        }
+        if (overBalls == 6 && overConceded == 0) bowler.maidens += 1;
+        overConceded = 0;
+        overBalls = 0;
       }
 
       // Innings completion checks.
@@ -332,13 +418,6 @@ class ScoringEngine {
       } else if (legalBalls >= oversLimit * 6) {
         isComplete = true;
         completionReason = 'overs';
-      }
-    }
-
-    // Ledger the last, incomplete over for maidens if it finished.
-    for (final entry in overLegal.entries) {
-      if (entry.value == 6 && (overRuns[entry.key] ?? 0) == 0) {
-        // already counted at the boundary; nothing to do
       }
     }
 
@@ -373,6 +452,7 @@ class ScoringEngine {
       oversLimit: oversLimit,
       target: target,
       yetToBat: yetToBat,
+      partnerships: partnerships,
     );
   }
 

@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import 'api.dart';
+import 'server_message.dart';
 
 /// Error returned by the V2 `/api/v1` surface.
 class V1ApiException implements Exception {
@@ -77,6 +78,30 @@ class V1User {
         onboardingCompleted: onboardingCompleted ?? this.onboardingCompleted,
         termsVersion: termsVersion,
       );
+}
+
+/// Address the server gives a WhatsApp sign-up until a real one is added.
+bool isPlaceholderEmail(String email) =>
+    email.trim().toLowerCase().endsWith('@phone.actiscore.local');
+
+/// Null when [raw] looks like an email address, otherwise what to tell the user.
+String? validateEmail(String raw) {
+  final email = raw.trim();
+  if (email.isEmpty) return 'Email is required.';
+  final valid = RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@.]{2,}$').hasMatch(email);
+  return valid && !isPlaceholderEmail(email)
+      ? null
+      : 'Enter a valid email address.';
+}
+
+/// Answer to "is this username free?".
+class UsernameCheck {
+  const UsernameCheck({required this.available, this.suggestion});
+
+  final bool available;
+
+  /// A free username to offer when the requested one is taken.
+  final String? suggestion;
 }
 
 class V1Session {
@@ -196,7 +221,7 @@ class V1Api {
       if (err is Map) {
         final details = err['details'];
         throw V1ApiException(
-          err['message']?.toString() ?? 'Request failed',
+          serverMessage(res.statusCode, err['message']),
           code: err['code']?.toString() ?? 'ERROR',
           status: res.statusCode,
           retryAfterSeconds: details is Map
@@ -205,7 +230,7 @@ class V1Api {
         );
       }
       throw V1ApiException(
-        'Request failed (${res.statusCode})',
+        serverMessage(res.statusCode, null),
         code: 'HTTP_${res.statusCode}',
         status: res.statusCode,
       );
@@ -254,6 +279,7 @@ class V1Api {
     required String accessToken,
     required String name,
     String? username,
+    String? email,
     String termsVersion = 'v1',
   }) async {
     final json = await _send(
@@ -264,6 +290,7 @@ class V1Api {
         'name': name,
         if (username != null && username.trim().isNotEmpty)
           'username': username.trim().toLowerCase(),
+        if (email != null && email.trim().isNotEmpty) 'email': email.trim(),
         'termsVersion': termsVersion,
       },
     );
@@ -272,6 +299,49 @@ class V1Api {
       user is Map ? Map<String, dynamic>.from(user) : const {},
     );
   }
+
+  Future<UsernameCheck> checkUsername(
+    String username, {
+    String name = '',
+    String? accessToken,
+  }) async {
+    final query = Uri(
+      queryParameters: {'username': username, 'name': name},
+    ).query;
+    final json = await _send(
+      'GET',
+      '/auth/username-check?$query',
+      token: accessToken,
+    );
+    return UsernameCheck(
+      available: json['available'] == true,
+      suggestion: json['suggestion']?.toString(),
+    );
+  }
+
+  static V1User _userFrom(Map<String, dynamic> json) {
+    final user = json['user'];
+    return V1User.fromJson(
+      user is Map ? Map<String, dynamic>.from(user) : const {},
+    );
+  }
+
+  Future<V1User> fetchMe(String accessToken) async =>
+      _userFrom(await _send('GET', '/me', token: accessToken));
+
+  Future<V1User> updateMe({
+    required String accessToken,
+    required String name,
+    required String username,
+    required String email,
+  }) async => _userFrom(
+    await _send(
+      'PATCH',
+      '/me',
+      token: accessToken,
+      body: {'name': name, 'username': username, 'email': email},
+    ),
+  );
 
   Future<V1Session> refresh({required String refreshToken}) async {
     final json = await _send(
@@ -317,6 +387,29 @@ class V1Api {
     return team is Map ? Map<String, dynamic>.from(team) : <String, dynamic>{};
   }
 
+  /// Grounds players have used or added; [query] also looks in other cities.
+  Future<List<Map<String, dynamic>>> searchGrounds({
+    required String city,
+    String query = '',
+  }) async {
+    final params = Uri(queryParameters: {'city': city, 'q': query}).query;
+    final json = await _send('GET', '/grounds?$params');
+    return _items(json['items']);
+  }
+
+  Future<void> addGround({
+    required String accessToken,
+    required String name,
+    required String city,
+  }) async {
+    await _send(
+      'POST',
+      '/grounds',
+      token: accessToken,
+      body: {'name': name, 'city': city},
+    );
+  }
+
   Future<Map<String, dynamic>> createTeam({
     required String accessToken,
     required String name,
@@ -356,15 +449,29 @@ class V1Api {
     required String accessToken,
     required String tournamentId,
     required String teamId,
+    required List<String> playerIds,
   }) async {
     final json = await _send(
       'POST',
       '/tournaments/${Uri.encodeComponent(tournamentId)}/registrations',
       token: accessToken,
-      body: {'teamId': teamId},
+      body: {'teamId': teamId, 'playerIds': playerIds},
     );
     final reg = json['registration'];
     return reg is Map ? Map<String, dynamic>.from(reg) : <String, dynamic>{};
+  }
+
+  /// Entries of the signed-in user's teams in this tournament.
+  Future<List<Map<String, dynamic>>> fetchMyEntries(
+    String accessToken,
+    String tournamentId,
+  ) async {
+    final json = await _send(
+      'GET',
+      '/tournaments/${Uri.encodeComponent(tournamentId)}/my-registrations',
+      token: accessToken,
+    );
+    return _items(json['items']);
   }
 
   Future<List<Map<String, dynamic>>> fetchFixtures(String tournamentId) async {
@@ -505,8 +612,53 @@ class V1Api {
     return _items(json['items']);
   }
 
+  /// A page anyone may read, also without an account.
+  Future<Map<String, dynamic>> fetchPublic(String path) => _send('GET', path);
+
   Future<List<Map<String, dynamic>>> fetchLiveStreams() async {
     final json = await _send('GET', '/streams');
     return _items(json['items']);
+  }
+
+  Future<List<Map<String, dynamic>>> fetchPublicTournamentAnnouncements(
+    String tournamentId,
+  ) async {
+    final json = await _send(
+      'GET',
+      '/tournaments/${Uri.encodeComponent(tournamentId)}/announcements',
+    );
+    return _items(json['items']);
+  }
+
+  Future<List<Map<String, dynamic>>> fetchPublicTournamentTeams(
+    String tournamentId,
+  ) async {
+    final json = await _send(
+      'GET',
+      '/tournaments/${Uri.encodeComponent(tournamentId)}/teams',
+    );
+    return _items(json['items']);
+  }
+
+  Future<Map<String, dynamic>> fetchTournamentRules(String tournamentId) async {
+    final json = await _send(
+      'GET',
+      '/tournaments/${Uri.encodeComponent(tournamentId)}/rules',
+    );
+    final rules = json['rules'];
+    return rules is Map ? Map<String, dynamic>.from(rules) : <String, dynamic>{};
+  }
+
+  Future<Map<String, dynamic>> fetchTournamentAccess({
+    required String tournamentId,
+    String? accessToken,
+  }) async {
+    final json = await _send(
+      'GET',
+      '/tournaments/${Uri.encodeComponent(tournamentId)}/access',
+      token: accessToken,
+    );
+    final access = json['access'];
+    return access is Map ? Map<String, dynamic>.from(access) : <String, dynamic>{};
   }
 }

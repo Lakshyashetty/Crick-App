@@ -66,6 +66,22 @@
       }
       a { color: var(--teal); text-decoration: none; }
       a:hover { text-decoration: underline; }
+      .actions { margin-top: 20px; }
+      .btn {
+        display: block;
+        margin-top: 10px;
+        padding: 13px 16px;
+        border-radius: 999px;
+        background: var(--teal);
+        color: #04120f;
+        font-weight: 700;
+      }
+      .btn.ghost {
+        background: transparent;
+        border: 1px solid var(--line);
+        color: var(--text);
+      }
+      .steps { margin-top: 14px; }
       .tag {
         display: inline-block;
         margin-top: 14px;
@@ -88,6 +104,14 @@
         the match, the scorecard and the live ticker.
       </p>
       <div class="tag" id="tag">SHARED LINK</div>
+      <div class="actions" id="actions" hidden>
+        <a class="btn" id="open" href="#">Open in ActiScore</a>
+        <a class="btn ghost" id="store" href="#" rel="noopener">Get the app on Google Play</a>
+        <p class="steps">
+          New to ActiScore? Install the app, register with your WhatsApp number,
+          then open this link again to join.
+        </p>
+      </div>
       <p class="hint">
         Need help? <a href="mailto:support@acticossportsandevents.com">support@acticossportsandevents.com</a>
       </p>
@@ -98,10 +122,15 @@
         var title = document.getElementById("title");
         var copy = document.getElementById("copy");
         var tag = document.getElementById("tag");
-        if (path.indexOf("/invite/") === 0) {
-          title.textContent = "You have been invited";
+        if (path.indexOf("/invite/tournament/") === 0) {
+          title.textContent = "Tournament invitation";
           copy.textContent =
-            "A teammate shared an ActiScore invite with you. Open the app to join the team and follow the score.";
+            "Open the ActiScore app to accept your tournament official or member invitation.";
+          tag.textContent = "TOURNAMENT INVITE";
+        } else if (path.indexOf("/invite/team/") === 0 || path.indexOf("/invite/") === 0) {
+          title.textContent = "Team invitation";
+          copy.textContent =
+            "A teammate shared an ActiScore team invite with you. Open the app to join the team and follow the score.";
           tag.textContent = "TEAM INVITE";
         } else if (path.indexOf("/p/") === 0) {
           title.textContent = "Player profile";
@@ -113,6 +142,19 @@
           copy.textContent =
             "Open the ActiScore app to see the fixtures, table and live scores for this tournament.";
           tag.textContent = "TOURNAMENT";
+        }
+
+        // Invitations double as the registration link for players.
+        if (path.indexOf("/invite/") === 0) {
+          var pkg = "com.actiscore.acticos";
+          var store = "https://play.google.com/store/apps/details?id=" + pkg;
+          document.getElementById("store").href = store;
+          document.getElementById("open").href = /android/i.test(navigator.userAgent)
+            ? "intent://" + location.host + path + "#Intent;scheme=" +
+              location.protocol.replace(":", "") + ";package=" + pkg +
+              ";S.browser_fallback_url=" + encodeURIComponent(store) + ";end"
+            : store;
+          document.getElementById("actions").hidden = false;
         }
       })();
     </script>

@@ -51,6 +51,7 @@ test('admin tournaments review: list, registrations with rosters, approve with c
       });
       assert.equal(p.status, 201);
     }
+    store.registerTeamPlayers(team.id);
     return team;
   };
   const teamA = await makeTeam(alice.accessToken, 'Alpha XI', 'ALP', 'pa');

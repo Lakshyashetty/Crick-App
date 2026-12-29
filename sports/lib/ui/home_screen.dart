@@ -1,10 +1,13 @@
+import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
 import '../data/discovery_api.dart';
 import '../data/models.dart';
+import '../data/scoring_lock.dart';
 import '../data/social_store.dart';
+import '../data/team_access.dart';
 import '../domain/live_score.dart';
 import '../state/app_state.dart';
 import 'community_screen.dart';
@@ -12,11 +15,11 @@ import 'discover_screen.dart';
 import 'go_live_chooser.dart';
 import 'profile_screen.dart';
 import 'match_center_screen.dart';
+import 'match_page.dart';
 import 'match_setup_screen.dart';
 import 'matches_screen.dart';
 import 'notifications_screen.dart';
 import 'recent_results_row.dart';
-import 'scoring_screen.dart';
 import 'skeletons.dart';
 import 'staggered.dart';
 import 'teams_screen.dart';
@@ -75,11 +78,10 @@ class _HomeScreenState extends State<HomeScreen>
   bool _createMenuOpen = false;
   List<Match> _matches = [];
   List<Team> _teams = [];
-  Set<String> _followingTeamIds = {};
   List<SocialPost> _feed = [];
   Map<String, Map<String, LiveScore>> _scores = {};
   bool _loading = true;
-  bool _started = false;
+  bool _onTop = false;
 
   @override
   void initState() {
@@ -115,30 +117,21 @@ class _HomeScreenState extends State<HomeScreen>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!_started) {
-      _started = true;
-      _load();
-    }
+    // Loads at the start and each time the person comes back to Home, so a
+    // match that was just started is there.
+    final onTop = ModalRoute.isCurrentOf(context) ?? true;
+    if (onTop && !_onTop) _load();
+    _onTop = onTop;
   }
 
   Future<void> _load() async {
     final app = AppScope.of(context);
     final repo = app.repository;
-    final token = app.session?.token;
+    unawaited(ScoringLock.refreshMine(repo.client));
+    unawaited(TeamAccess.refresh(repo.client));
     final results = await Future.wait([repo.getMatches(), repo.getTeams()]);
     final matches = results[0] as List<Match>;
     final feed = await SocialStore().posts();
-    final followingTeamIds = <String>{};
-    if (token != null) {
-      try {
-        final following = await DiscoveryApi().myFollowing(token);
-        for (final user in following.items) {
-          if (user.teamId != null) followingTeamIds.add(user.teamId!);
-        }
-      } catch (_) {
-        // Discovery can fail independently of the home feed.
-      }
-    }
     final reader = LiveScoreReader(repo);
     final scores = <String, Map<String, LiveScore>>{};
     final toScore = [
@@ -155,7 +148,6 @@ class _HomeScreenState extends State<HomeScreen>
     setState(() {
       _matches = matches;
       _teams = results[1] as List<Team>;
-      _followingTeamIds = followingTeamIds;
       _feed = feed.take(2).toList();
       _scores = scores;
       _loading = false;
@@ -176,7 +168,6 @@ class _HomeScreenState extends State<HomeScreen>
           ? _bottomUpRoute(page)
           : MaterialPageRoute(builder: (_) => page),
     );
-    if (mounted) _load();
   }
 
   Route<T> _bottomUpRoute<T>(Widget page) {
@@ -217,18 +208,21 @@ class _HomeScreenState extends State<HomeScreen>
       final nameB = _team(m.teamBId)?.name ?? 'Team B';
       final innings = _scores[m.id]?.values.toList() ?? const <LiveScore>[];
       final current = innings.isEmpty ? null : innings.last;
+      final action = ScoringLock.mayScore(m.id) == true
+          ? 'continue scoring'
+          : 'view';
       tiles.add(
         _NotificationTile(
           icon: Icons.sensors_rounded,
           color: AppColors.red,
           title: '$nameA vs $nameB',
           body: current == null
-              ? 'Match in progress â€” tap to continue scoring'
-              : '${current.text} (${current.overs} ov) Â· tap to continue',
+              ? 'Match in progress — tap to $action'
+              : '${current.text} (${current.overs} ov) · tap to $action',
           live: true,
           onTap: () {
             Navigator.of(context).pop();
-            _open(ScoringScreen(matchId: m.id));
+            _open(matchPage(m));
           },
         ),
       );
@@ -242,7 +236,7 @@ class _HomeScreenState extends State<HomeScreen>
           color: AppColors.green,
           title: '$nameA vs $nameB',
           body: m.resultText.isEmpty
-              ? 'Match completed â€” scorecard ready'
+              ? 'Match completed — scorecard ready'
               : m.resultText,
           onTap: () {
             Navigator.of(context).pop();
@@ -266,10 +260,52 @@ class _HomeScreenState extends State<HomeScreen>
         ),
       );
     }
+    var unread = 0;
     final token = AppScope.of(context).session?.token;
     if (token != null) {
       try {
         final social = await DiscoveryApi().notifications(token);
+        unread = social
+            .where((i) => !i.isRead)
+            .where(
+              (i) =>
+                  isTournamentUpdate(i) ||
+                  i.type == 'follow' ||
+                  i.type == 'team.member_left',
+            )
+            .length;
+        // Seen once this sheet is open, so the next visit starts at zero.
+        if (unread > 0) {
+          DiscoveryApi().markNotificationsRead(token).catchError((_) {});
+        }
+        // Team entry updates come first: they usually need an answer.
+        tiles.insertAll(0, [
+          for (final item
+              in social.where((i) => i.type == 'team.member_left').take(3))
+            _NotificationTile(
+              icon: Icons.group_remove_rounded,
+              color: AppColors.teal,
+              title: item.title,
+              body: item.message,
+              onTap: () {
+                Navigator.of(context).pop();
+                _open(const TeamsScreen());
+              },
+            ),
+          for (final item in social.where(isTournamentUpdate).take(5))
+            _NotificationTile(
+              icon: isScheduleUpdate(item)
+                  ? Icons.calendar_month_rounded
+                  : Icons.how_to_reg_rounded,
+              color: AppColors.teal,
+              title: item.title.isEmpty ? 'Tournament entry update' : item.title,
+              body: item.message.isEmpty ? 'Tap to see your entry' : item.message,
+              onTap: () {
+                Navigator.of(context).pop();
+                openRegistrationUpdate(context, item);
+              },
+            ),
+        ]);
         for (final item
             in social.where((item) => item.type == 'follow').take(5)) {
           tiles.add(
@@ -317,8 +353,8 @@ class _HomeScreenState extends State<HomeScreen>
                       ),
                     ),
                     const Spacer(),
-                    if (tiles.isNotEmpty)
-                      Pill(text: '${tiles.length} NEW', color: AppColors.red),
+                    if (unread > 0)
+                      Pill(text: '$unread NEW', color: AppColors.red),
                     TextButton(
                       onPressed: () {
                         Navigator.of(sheetContext).pop();
@@ -784,12 +820,7 @@ class _HomeScreenState extends State<HomeScreen>
     final venue = match.venue.isEmpty ? 'Local ground' : match.venue;
 
     void open() {
-      if (_followingTeamIds.contains(match.teamAId) ||
-          _followingTeamIds.contains(match.teamBId)) {
-        _open(MatchCenterScreen(matchId: match.id));
-      } else {
-        _open(ScoringScreen(matchId: match.id));
-      }
+      _open(matchPage(match));
     }
 
     return Material(
@@ -895,7 +926,15 @@ class _HomeScreenState extends State<HomeScreen>
                       style: AppText.monoSm.copyWith(color: AppColors.limeVolt),
                     ),
                     const Spacer(),
-                    _limeButton('View match', open),
+                    ValueListenableBuilder(
+                      valueListenable: ScoringLock.mine,
+                      builder: (_, mine, _) => _limeButton(
+                        mine?.contains(match.id) ?? false
+                            ? 'Continue scoring'
+                            : 'View match',
+                        open,
+                      ),
+                    ),
                   ],
                 ),
               ),

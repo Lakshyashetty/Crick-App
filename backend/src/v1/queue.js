@@ -70,6 +70,7 @@ export function createJobQueue({
 
   async function drain({
     categories = null,
+    jobIds = null,
     limit = 10,
     leaseMs = 60_000,
     onBeforeSend = null,
@@ -82,6 +83,11 @@ export function createJobQueue({
       leaseMs,
       limit,
       categories,
+      ids: jobIds,
+      // A login code is sent only by the request that asked for it, which
+      // checks that its challenge is still active. A general drain (outbox
+      // notifications) must never pick one up.
+      exclude: jobIds || (categories && categories.includes('AUTH_OTP')) ? null : ['AUTH_OTP'],
     });
     summary.claimed = claimed.length;
 

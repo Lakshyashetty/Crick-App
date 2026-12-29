@@ -41,7 +41,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 500));
 
     expect(tester.takeException(), isNull);
-    expect(find.text('Go live with phone'), findsOneWidget);
+    expect(find.text('Record with overlay'), findsOneWidget);
     expect(find.text('Go live with OBS'), findsOneWidget);
   });
 
@@ -69,7 +69,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
 
-    await tester.tap(find.text('Go live with phone'));
+    await tester.tap(find.text('Record with overlay'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
     await tester.pump(const Duration(seconds: 2));

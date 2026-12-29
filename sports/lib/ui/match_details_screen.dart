@@ -2,12 +2,16 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../data/friendly_error.dart';
 import '../data/api_client.dart';
 import '../data/match_api.dart';
 import '../data/match_ids.dart';
 import '../data/models.dart';
+import '../data/scoring_lock.dart';
+import '../data/scoring_results.dart';
 import '../state/app_state.dart';
 import 'city_picker_screen.dart';
+import 'ground_picker_screen.dart';
 import 'scoring_screen.dart';
 import 'squad_sheet.dart';
 import 'staggered.dart';
@@ -129,6 +133,22 @@ class _MatchDetailsScreenState extends State<MatchDetailsScreen> {
       ),
     );
     if (city != null && mounted) setState(() => _draft.city = city);
+  }
+
+  Future<void> _pickGround() async {
+    final ground = await Navigator.of(context).push<GroundOption>(
+      MaterialPageRoute(
+        builder: (_) => GroundPickerScreen(
+          city: _draft.city,
+          selected: _groundCtrl.text.trim(),
+        ),
+      ),
+    );
+    if (ground == null || !mounted) return;
+    setState(() {
+      _groundCtrl.text = ground.name;
+      _draft.ground = ground.name;
+    });
   }
 
   Future<bool> _ensureOfficialsLoaded() {
@@ -338,9 +358,12 @@ class _MatchDetailsScreenState extends State<MatchDetailsScreen> {
           isScrollControlled: true,
           showDragHandle: true,
           backgroundColor: flowSurface,
-          builder: (_) => FlowTheme(
-            child: _OfficialFormSheet(
-              defaultRole: initialRole ?? MatchOfficialRole.umpire,
+          builder: (_) => SafeArea(
+            top: false,
+            child: FlowTheme(
+              child: _OfficialFormSheet(
+                defaultRole: initialRole ?? MatchOfficialRole.umpire,
+              ),
             ),
           ),
         );
@@ -488,7 +511,7 @@ class _MatchDetailsScreenState extends State<MatchDetailsScreen> {
         child: StatefulBuilder(
           builder: (context, setSheet) => SafeArea(
             top: false,
-            child: Padding(
+            child: SingleChildScrollView(
               padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -553,12 +576,13 @@ class _MatchDetailsScreenState extends State<MatchDetailsScreen> {
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
+      isScrollControlled: true,
       backgroundColor: flowSurface,
       builder: (sheetContext) => FlowTheme(
         child: StatefulBuilder(
           builder: (context, setSheet) => SafeArea(
             top: false,
-            child: Padding(
+            child: SingleChildScrollView(
               padding: const EdgeInsets.fromLTRB(20, 0, 20, 22),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -659,11 +683,34 @@ class _MatchDetailsScreenState extends State<MatchDetailsScreen> {
       _draft.city,
     ].where((part) => part.trim().isNotEmpty).join(', ');
 
-    final existingMatches = await repo.getMatches();
+    final String matchId;
+    var notCounted = false;
+    try {
+      final link = _draft.linkMatch;
+      final inTournament = _draft.tournamentMatch;
+      String? linked;
+      if (link != null) {
+        linked = await link(_draft.overs);
+      } else if (inTournament != null) {
+        linked = await inTournament(_draft.overs, venue);
+        notCounted = linked == null;
+      }
+      if (linked != null) {
+        matchId = linked;
+      } else {
+        final existingMatches = await repo.getMatches();
+        matchId = newMatchId(
+          taken: {for (final existing in existingMatches) existing.id},
+        );
+      }
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _creating = false);
+      _snack(friendlyError(error));
+      return;
+    }
     final match = Match(
-      id: newMatchId(
-        taken: {for (final existing in existingMatches) existing.id},
-      ),
+      id: matchId,
       teamAId: _draft.teamA!.id,
       teamBId: _draft.teamB!.id,
       overs: _draft.overs,
@@ -678,6 +725,8 @@ class _MatchDetailsScreenState extends State<MatchDetailsScreen> {
       overlaySlug: _draft.overlaySlug,
       overlayName: _draft.overlayName,
       createdAt: startNow ? DateTime.now() : _draft.scheduledAt,
+      oversPerBowler: _draft.oversPerBowler.clamp(1, _draft.overs),
+      powerPlay: _draft.powerPlay.clamp(0, _draft.overs),
     );
 
     try {
@@ -700,10 +749,21 @@ class _MatchDetailsScreenState extends State<MatchDetailsScreen> {
 
       final saved = await MatchApi(repo).push(match.id);
       if (!mounted) return;
-      if (!saved) {
+      if (!saved.isSaved) {
+        repo.dropUnsaved(match.id);
         setState(() => _creating = false);
-        _snack('Cannot save the match online. Check your connection.');
+        _snack(
+          identical(saved, SaveResult.offline)
+              ? 'Cannot save the match online. Check your connection.'
+              : saved.message,
+        );
         return;
+      }
+      ScoringLock.addMine(match.id);
+      if (notCounted) {
+        _snack(
+          'Match saved. Only the tournament organiser can add matches to its points table, so this one will not count there.',
+        );
       }
 
       final officialSelections = <Map<String, Object?>>[];
@@ -728,9 +788,12 @@ class _MatchDetailsScreenState extends State<MatchDetailsScreen> {
         }
       }
 
-      if (startNow) {
+      if (_draft.linkMatch != null) {
+        // The tournament page opens scoring, so Back returns there.
+        Navigator.of(context).pop(match.id);
+      } else if (startNow) {
         Navigator.of(context).pushAndRemoveUntil(
-          MaterialPageRoute(builder: (_) => ScoringScreen(matchId: match.id)),
+          MaterialPageRoute(builder: (_) => ScoringScreen(matchId: match.id, fresh: true)),
           (route) => route.isFirst,
         );
       } else {
@@ -760,7 +823,7 @@ class _MatchDetailsScreenState extends State<MatchDetailsScreen> {
     } catch (error) {
       if (!mounted) return;
       setState(() => _creating = false);
-      _snack(error.toString().replaceFirst('Exception: ', ''));
+      _snack(friendlyError(error));
     }
   }
 
@@ -832,23 +895,26 @@ class _MatchDetailsScreenState extends State<MatchDetailsScreen> {
           minimum: const EdgeInsets.fromLTRB(14, 8, 14, 12),
           child: Row(
             children: [
-              Expanded(
-                child: SizedBox(
-                  height: 50,
-                  child: OutlinedButton(
-                    onPressed: _creating ? null : _schedule,
-                    child: const Text(
-                      'Schedule match',
-                      maxLines: 1,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
+              // A match from the tournament schedule already has its date.
+              if (_draft.linkMatch == null) ...[
+                Expanded(
+                  child: SizedBox(
+                    height: 50,
+                    child: OutlinedButton(
+                      onPressed: _creating ? null : _schedule,
+                      child: const Text(
+                        'Schedule match',
+                        maxLines: 1,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 10),
+                const SizedBox(width: 10),
+              ],
               Expanded(
                 child: SizedBox(
                   height: 50,
@@ -934,6 +1000,7 @@ class _MatchDetailsScreenState extends State<MatchDetailsScreen> {
     return ListView(
       shrinkWrap: widget.embedded,
       physics: widget.embedded ? const NeverScrollableScrollPhysics() : null,
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       padding: widget.embedded
           ? EdgeInsets.zero
           : const EdgeInsets.fromLTRB(16, 4, 16, 22),
@@ -1024,11 +1091,12 @@ class _MatchDetailsScreenState extends State<MatchDetailsScreen> {
                 onTap: _pickCity,
               ),
               const SizedBox(height: 12),
-              FlowUnderlineField(
+              FlowUnderlineTap(
                 label: 'Ground*',
-                controller: _groundCtrl,
-                hint: 'Enter ground name',
-                onChanged: (value) => _draft.ground = value,
+                value: _groundCtrl.text,
+                hint: 'Select or search ground',
+                showChevron: true,
+                onTap: _pickGround,
               ),
               const SizedBox(height: 14),
               FlowUnderlineTap(
@@ -1395,63 +1463,63 @@ class _OfficialFormSheetState extends State<_OfficialFormSheet> {
   Widget build(BuildContext context) {
     return Padding(
       padding: EdgeInsets.only(
-        left: 20,
-        right: 20,
-        top: 2,
-        bottom: MediaQuery.viewInsetsOf(context).bottom + 20,
+        bottom: MediaQuery.viewInsetsOf(context).bottom,
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          const Text(
-            'Add official',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-          ),
-          const SizedBox(height: 4),
-          const Text(
-            'Saved once and available for every upcoming match.',
-            style: TextStyle(fontSize: 12, color: flowMuted),
-          ),
-          const SizedBox(height: 16),
-          TextField(
-            controller: _name,
-            autofocus: true,
-            textCapitalization: TextCapitalization.words,
-            decoration: const InputDecoration(labelText: 'Official name'),
-            onChanged: (_) => setState(() {}),
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _phone,
-            keyboardType: TextInputType.phone,
-            decoration: const InputDecoration(
-              labelText: 'WhatsApp number',
-              hintText: '919876543210',
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(20, 2, 20, 20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'Add official',
+              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
             ),
-            onChanged: (_) => setState(() {}),
-          ),
-          const SizedBox(height: 12),
-          DropdownButtonFormField<MatchOfficialRole>(
-            initialValue: _role,
-            decoration: const InputDecoration(labelText: 'Role'),
-            items: MatchOfficialRole.values
-                .map(
-                  (role) =>
-                      DropdownMenuItem(value: role, child: Text(role.label)),
-                )
-                .toList(),
-            onChanged: (value) => setState(() => _role = value ?? _role),
-          ),
-          const SizedBox(height: 18),
-          FilledButton.icon(
-            onPressed: _name.text.trim().isEmpty || _phone.text.trim().isEmpty
-                ? null
-                : _save,
-            icon: const Icon(Icons.person_add_alt_1_rounded, size: 18),
-            label: const Text('Add official'),
-          ),
-        ],
+            const SizedBox(height: 4),
+            const Text(
+              'Saved once and available for every upcoming match.',
+              style: TextStyle(fontSize: 12, color: flowMuted),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: _name,
+              autofocus: true,
+              textCapitalization: TextCapitalization.words,
+              decoration: const InputDecoration(labelText: 'Official name'),
+              onChanged: (_) => setState(() {}),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _phone,
+              keyboardType: TextInputType.phone,
+              decoration: const InputDecoration(
+                labelText: 'WhatsApp number',
+                hintText: '919876543210',
+              ),
+              onChanged: (_) => setState(() {}),
+            ),
+            const SizedBox(height: 12),
+            DropdownButtonFormField<MatchOfficialRole>(
+              initialValue: _role,
+              decoration: const InputDecoration(labelText: 'Role'),
+              items: MatchOfficialRole.values
+                  .map(
+                    (role) =>
+                        DropdownMenuItem(value: role, child: Text(role.label)),
+                  )
+                  .toList(),
+              onChanged: (value) => setState(() => _role = value ?? _role),
+            ),
+            const SizedBox(height: 18),
+            FilledButton.icon(
+              onPressed: _name.text.trim().isEmpty || _phone.text.trim().isEmpty
+                  ? null
+                  : _save,
+              icon: const Icon(Icons.person_add_alt_1_rounded, size: 18),
+              label: const Text('Add official'),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1512,7 +1580,7 @@ class _TossSheetState extends State<_TossSheet> {
 
     return SafeArea(
       top: false,
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
         child: Column(
           mainAxisSize: MainAxisSize.min,

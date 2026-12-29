@@ -1,13 +1,16 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../data/v1_api.dart';
+import '../data/v1_auth_retry.dart';
 import '../state/app_state.dart';
 import 'login_screen.dart';
 import 'theme.dart';
+import 'username_field.dart';
 
 /// Welcome / entry screen shown to signed-out users. Keeps email/OBS login as a
 /// secondary path for existing accounts while WhatsApp OTP becomes the default.
@@ -461,6 +464,11 @@ class _OtpScreenState extends State<OtpScreen> {
                 'Enter the 6-digit code sent on WhatsApp to ${_challenge.phoneMasked}.',
                 style: const TextStyle(fontSize: 14, height: 1.4),
               ),
+              const SizedBox(height: 6),
+              Text(
+                'The code is valid for 5 minutes. You can try up to 5 times.',
+                style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+              ),
               const SizedBox(height: 20),
               TextField(
                 key: const Key('otp-field'),
@@ -534,20 +542,29 @@ class _OtpScreenState extends State<OtpScreen> {
   }
 }
 
-/// Required onboarding step: full name, unique username and terms acceptance.
+/// Required onboarding step: full name, unique username, email and terms.
 class ProfileSetupScreen extends StatefulWidget {
-  const ProfileSetupScreen({super.key, this.v1Api});
+  const ProfileSetupScreen({super.key, this.v1Api, this.usernameNumber});
 
   final V1Api? v1Api;
 
-  static String suggestUsername(String name, String phoneE164) {
+  /// Number put after the name in the generated username. Random when null; it
+  /// is not taken from the phone number because usernames are public.
+  final String? usernameNumber;
+
+  /// `Asha Rao` and `4821` become `asha_rao_4821`.
+  static String suggestUsername(String name, String number) {
     final base = name
         .toLowerCase()
         .replaceAll(RegExp(r'[^a-z0-9]+'), '_')
         .replaceAll(RegExp(r'^_+|_+$'), '');
-    final digits = phoneE164.replaceAll(RegExp(r'\D'), '');
+    final digits = number.replaceAll(RegExp(r'\D'), '');
     final suffix = digits.length >= 4 ? digits.substring(digits.length - 4) : '';
     var candidate = base.isEmpty ? 'player' : base;
+    // Leave room for the number so a long name does not push it out.
+    if (candidate.length > 19) {
+      candidate = candidate.substring(0, 19).replaceAll(RegExp(r'_+$'), '');
+    }
     if (suffix.isNotEmpty) candidate = '${candidate}_$suffix';
     if (candidate.length > 24) candidate = candidate.substring(0, 24);
     while (candidate.length < 3) {
@@ -563,6 +580,12 @@ class ProfileSetupScreen extends StatefulWidget {
 class _ProfileSetupScreenState extends State<ProfileSetupScreen> {
   final _name = TextEditingController();
   final _username = TextEditingController();
+  final _email = TextEditingController();
+  late final String _number =
+      widget.usernameNumber ?? '${1000 + Random().nextInt(9000)}';
+  late final V1Api _api = widget.v1Api ?? V1Api();
+  String? _usernameError;
+  String? _emailError;
   bool _terms = false;
   bool _usernameEdited = false;
   bool _loading = false;
@@ -577,13 +600,20 @@ class _ProfileSetupScreenState extends State<ProfileSetupScreen> {
     final user = AppScope.of(context).v1User;
     if (user != null) {
       if (user.name.isNotEmpty && user.name != 'Player') _name.text = user.name;
-      if (user.username.isNotEmpty) {
+      if (!isPlaceholderEmail(user.email)) _email.text = user.email;
+      // A new account starts with a stand-in such as user_4f9a1c.
+      final chosen =
+          user.username.isNotEmpty &&
+          !RegExp(
+            r'^user_([0-9a-f]{6}|\d{1,6}_[0-9a-f]{4})$',
+          ).hasMatch(user.username);
+      if (chosen) {
         _username.text = user.username;
         _usernameEdited = true;
       } else {
         _username.text = ProfileSetupScreen.suggestUsername(
           _name.text,
-          user.phoneE164,
+          _number,
         );
       }
     }
@@ -593,6 +623,7 @@ class _ProfileSetupScreenState extends State<ProfileSetupScreen> {
   void dispose() {
     _name.dispose();
     _username.dispose();
+    _email.dispose();
     super.dispose();
   }
 
@@ -600,30 +631,39 @@ class _ProfileSetupScreenState extends State<ProfileSetupScreen> {
     if (_loading) return;
     final name = _name.text.trim();
     final username = _username.text.trim().toLowerCase();
+    final email = _email.text.trim();
     if (name.length < 2) {
       setState(() => _error = 'Enter your full name.');
       return;
     }
-    if (!RegExp(r'^[a-z0-9_]{3,24}$').hasMatch(username)) {
-      setState(() {
-        _error = 'Username must be 3-24 characters: lowercase letters, numbers or underscore.';
-      });
+    if (!UsernameField.pattern.hasMatch(username)) {
+      setState(() => _usernameError = UsernameField.formatMessage);
+      return;
+    }
+    final emailProblem = validateEmail(email);
+    if (emailProblem != null) {
+      setState(() => _emailError = emailProblem);
       return;
     }
     if (!_terms) {
       setState(() => _error = 'Please accept the Terms and Privacy policy to continue.');
       return;
     }
+    FocusScope.of(context).unfocus();
     setState(() {
       _loading = true;
       _error = null;
     });
     final state = AppScope.of(context);
     try {
-      final user = await (widget.v1Api ?? V1Api()).completeOnboarding(
-        accessToken: state.accessToken,
-        name: name,
-        username: username,
+      final user = await withV1AuthRetry(
+        state,
+        (token) => _api.completeOnboarding(
+          accessToken: token,
+          name: name,
+          username: username,
+          email: email,
+        ),
       );
       await state.completeV1Onboarding(user);
       if (!mounted) return;
@@ -636,9 +676,14 @@ class _ProfileSetupScreenState extends State<ProfileSetupScreen> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = error.code == 'USERNAME_TAKEN'
-            ? 'That username is already taken. Try another one.'
-            : error.message;
+        switch (error.code) {
+          case 'USERNAME_TAKEN':
+            _usernameError = UsernameField.takenMessage;
+          case 'EMAIL_TAKEN':
+            _emailError = error.message;
+          default:
+            _error = error.message;
+        }
       });
     } catch (_) {
       if (!mounted) return;
@@ -651,7 +696,6 @@ class _ProfileSetupScreenState extends State<ProfileSetupScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
         title: const Text('Your profile'),
@@ -670,19 +714,19 @@ class _ProfileSetupScreenState extends State<ProfileSetupScreen> {
               const SizedBox(height: 18),
               TextField(
                 controller: _name,
+                enabled: !_loading,
                 textCapitalization: TextCapitalization.words,
                 textInputAction: TextInputAction.next,
+                autofillHints: const [AutofillHints.name],
                 maxLength: 80,
                 onChanged: (value) {
                   if (_error != null) setState(() => _error = null);
                   if (!_usernameEdited) {
-                    final user = AppScope.of(context).v1User;
-                    setState(() {
-                      _username.text = ProfileSetupScreen.suggestUsername(
-                        value,
-                        user?.phoneE164 ?? '',
-                      );
-                    });
+                    setState(() => _usernameError = null);
+                    _username.text = ProfileSetupScreen.suggestUsername(
+                      value,
+                      _number,
+                    );
                   }
                 },
                 decoration: const InputDecoration(
@@ -692,25 +736,51 @@ class _ProfileSetupScreenState extends State<ProfileSetupScreen> {
                 ),
               ),
               const SizedBox(height: 12),
-              TextField(
+              UsernameField(
                 controller: _username,
-                autocorrect: false,
-                maxLength: 24,
-                onChanged: (_) {
-                  _usernameEdited = true;
-                  if (_error != null) setState(() => _error = null);
-                },
-                decoration: const InputDecoration(
-                  labelText: 'Username',
-                  counterText: '',
-                  prefixText: '@',
-                  prefixIcon: Icon(Icons.alternate_email_rounded),
+                enabled: !_loading,
+                autoGenerated: !_usernameEdited,
+                serverError: _usernameError,
+                helperText:
+                    'Made from your name. You can change it now or later in your profile.',
+                check: (value) => _api.checkUsername(
+                  value,
+                  name: _name.text,
+                  accessToken: AppScope.of(context).accessToken,
                 ),
+                // Clearing the box, or typing the app's own suggestion back,
+                // hands the choice back to the app.
+                onEdited: () => setState(() {
+                  final text = _username.text;
+                  _usernameEdited =
+                      text.isNotEmpty &&
+                      text !=
+                          ProfileSetupScreen.suggestUsername(
+                            _name.text,
+                            _number,
+                          );
+                  _usernameError = null;
+                  _error = null;
+                }),
               ),
-              const SizedBox(height: 6),
-              Text(
-                'Your unique handle. You can change it later in Settings.',
-                style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('email-field'),
+                controller: _email,
+                enabled: !_loading,
+                autocorrect: false,
+                keyboardType: TextInputType.emailAddress,
+                // The phone offers the email saved in Google or iCloud.
+                autofillHints: const [AutofillHints.email],
+                onChanged: (_) {
+                  if (_emailError != null) setState(() => _emailError = null);
+                },
+                decoration: InputDecoration(
+                  labelText: 'Email *',
+                  prefixIcon: const Icon(Icons.mail_outline_rounded),
+                  errorText: _emailError,
+                  errorMaxLines: 2,
+                ),
               ),
               const SizedBox(height: 12),
               CheckboxListTile(

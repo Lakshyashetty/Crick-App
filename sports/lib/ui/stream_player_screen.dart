@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
 
-import '../data/live_settings.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
@@ -10,12 +9,12 @@ class StreamPlayerScreen extends StatefulWidget {
     super.key,
     required this.title,
     this.live = true,
-    this.url,
+    required this.url,
   });
 
   final String title;
   final bool live;
-  final String? url;
+  final String url;
 
   @override
   State<StreamPlayerScreen> createState() => _StreamPlayerScreenState();
@@ -38,7 +37,7 @@ class _StreamPlayerScreenState extends State<StreamPlayerScreen> {
       _error = null;
     });
     final controller = VideoPlayerController.networkUrl(
-      Uri.parse(widget.url ?? LiveSettings.defaults.playlistUrl),
+      Uri.parse(widget.url),
     );
     try {
       await controller.initialize().timeout(const Duration(seconds: 12));
@@ -57,7 +56,7 @@ class _StreamPlayerScreenState extends State<StreamPlayerScreen> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Stream unavailable. Start the encoder and try again.';
+        _error = 'This stream is not available right now. Please try again.';
       });
     }
   }

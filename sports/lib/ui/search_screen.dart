@@ -4,12 +4,11 @@ import '../data/models.dart';
 import '../state/app_state.dart';
 import 'community_screen.dart';
 import 'matches_screen.dart';
-import 'scoring_screen.dart';
 import 'skeletons.dart';
 import 'staggered.dart';
 import 'stats_screen.dart';
 import 'teams_screen.dart';
-import 'match_center_screen.dart';
+import 'match_page.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
@@ -379,11 +378,7 @@ class _SearchScreenState extends State<SearchScreen> {
           size: 18,
           color: scheme.onSurfaceVariant,
         ),
-        onTap: () => _open(
-          live
-              ? ScoringScreen(matchId: match.id)
-              : MatchCenterScreen(matchId: match.id),
-        ),
+        onTap: () => _open(matchPage(match)),
       ),
     );
   }
@@ -394,9 +389,10 @@ class _SearchScreenState extends State<SearchScreen> {
     showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
+      isScrollControlled: true,
       builder: (sheetContext) => SafeArea(
         top: false,
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
           child: Column(
             mainAxisSize: MainAxisSize.min,

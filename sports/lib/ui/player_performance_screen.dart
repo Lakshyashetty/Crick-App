@@ -156,97 +156,100 @@ class _PlayerPerformanceScreenState extends State<PlayerPerformanceScreen> {
       showDragHandle: true,
       builder: (sheetContext) {
         var query = '';
-        return StatefulBuilder(
-          builder: (sheetContext, setSheetState) {
-            final filtered = _roster
-                .where(
-                  (p) => p.name.toLowerCase().contains(query.toLowerCase()),
-                )
-                .toList();
-            return Padding(
-              padding: EdgeInsets.only(
-                bottom: MediaQuery.viewInsetsOf(sheetContext).bottom,
-              ),
-              child: SizedBox(
-                height: MediaQuery.sizeOf(sheetContext).height * 0.7,
-                child: Column(
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
-                      child: TextField(
-                        autofocus: false,
-                        decoration: InputDecoration(
-                          hintText: 'Search players',
-                          prefixIcon: const Icon(Icons.search_rounded),
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(14),
-                            borderSide: BorderSide.none,
+        return SafeArea(
+          top: false,
+          child: StatefulBuilder(
+            builder: (sheetContext, setSheetState) {
+              final filtered = _roster
+                  .where(
+                    (p) => p.name.toLowerCase().contains(query.toLowerCase()),
+                  )
+                  .toList();
+              return Padding(
+                padding: EdgeInsets.only(
+                  bottom: MediaQuery.viewInsetsOf(sheetContext).bottom,
+                ),
+                child: SizedBox(
+                  height: MediaQuery.sizeOf(sheetContext).height * 0.7,
+                  child: Column(
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+                        child: TextField(
+                          autofocus: false,
+                          decoration: InputDecoration(
+                            hintText: 'Search players',
+                            prefixIcon: const Icon(Icons.search_rounded),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14),
+                              borderSide: BorderSide.none,
+                            ),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14),
+                              borderSide: BorderSide.none,
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14),
+                              borderSide: BorderSide.none,
+                            ),
                           ),
-                          enabledBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(14),
-                            borderSide: BorderSide.none,
-                          ),
-                          focusedBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(14),
-                            borderSide: BorderSide.none,
-                          ),
+                          onChanged: (value) =>
+                              setSheetState(() => query = value.trim()),
                         ),
-                        onChanged: (value) =>
-                            setSheetState(() => query = value.trim()),
                       ),
-                    ),
-                    Expanded(
-                      child: filtered.isEmpty
-                          ? const EmptyState(
-                              icon: Icons.person_search_outlined,
-                              title: 'No players found',
-                              body: 'Players appear here once squads are added to scored matches.',
-                            )
-                          : ListView.builder(
-                              padding: const EdgeInsets.fromLTRB(12, 0, 12, 20),
-                              itemCount: filtered.length,
-                              itemBuilder: (context, index) {
-                                final player = filtered[index];
-                                final team = _teams[player.teamId];
-                                return ListTile(
-                                  leading: CircleAvatar(
-                                    backgroundColor: Theme.of(context)
-                                        .colorScheme
-                                        .surfaceContainerHigh,
-                                    child: Text(
-                                      player.name.isEmpty
-                                          ? '?'
-                                          : player.name
-                                                .substring(0, 1)
-                                                .toUpperCase(),
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w800,
+                      Expanded(
+                        child: filtered.isEmpty
+                            ? const EmptyState(
+                                icon: Icons.person_search_outlined,
+                                title: 'No players found',
+                                body: 'Players appear here once squads are added to scored matches.',
+                              )
+                            : ListView.builder(
+                                padding: const EdgeInsets.fromLTRB(12, 0, 12, 20),
+                                itemCount: filtered.length,
+                                itemBuilder: (context, index) {
+                                  final player = filtered[index];
+                                  final team = _teams[player.teamId];
+                                  return ListTile(
+                                    leading: CircleAvatar(
+                                      backgroundColor: Theme.of(context)
+                                          .colorScheme
+                                          .surfaceContainerHigh,
+                                      child: Text(
+                                        player.name.isEmpty
+                                            ? '?'
+                                            : player.name
+                                                  .substring(0, 1)
+                                                  .toUpperCase(),
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.w800,
+                                        ),
                                       ),
                                     ),
-                                  ),
-                                  title: Text(
-                                    player.name,
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.w700,
+                                    title: Text(
+                                      player.name,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w700,
+                                      ),
                                     ),
-                                  ),
-                                  subtitle: Text(
-                                    team == null
-                                        ? 'Player'
-                                        : '${team.name} · ${player.role.label}',
-                                    style: const TextStyle(fontSize: 11),
-                                  ),
-                                  onTap: () =>
-                                      Navigator.pop(sheetContext, player.id),
-                                );
-                              },
-                            ),
-                    ),
-                  ],
+                                    subtitle: Text(
+                                      team == null
+                                          ? 'Player'
+                                          : '${team.name} · ${player.role.label}',
+                                      style: const TextStyle(fontSize: 11),
+                                    ),
+                                    onTap: () =>
+                                        Navigator.pop(sheetContext, player.id),
+                                  );
+                                },
+                              ),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-            );
-          },
+              );
+            },
+          ),
         );
       },
     );

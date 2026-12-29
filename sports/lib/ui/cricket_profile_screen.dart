@@ -10,6 +10,7 @@ import '../data/discovery_api.dart';
 import '../data/models.dart';
 import '../domain/live_score.dart';
 import '../state/app_state.dart';
+import 'dispose_on_close.dart';
 import 'discover_screen.dart';
 import 'achievement_badge.dart';
 import 'player_performance_screen.dart';
@@ -214,55 +215,59 @@ class _CricketProfileScreenState extends State<CricketProfileScreen> {
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
-      builder: (sheetContext) => Padding(
-        padding: const EdgeInsets.fromLTRB(20, 4, 20, 28),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'Your profile link',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'Share this link so scorers and teammates can find your profile.',
-              style: TextStyle(
-                fontSize: 12,
-                color: Theme.of(sheetContext).colorScheme.onSurfaceVariant,
+      isScrollControlled: true,
+      builder: (sheetContext) => SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 28),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Your profile link',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
               ),
-            ),
-            const SizedBox(height: 16),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: Theme.of(sheetContext).colorScheme.surfaceContainerHigh,
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: SelectableText(
-                _profileLink,
-                style: const TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
+              const SizedBox(height: 6),
+              Text(
+                'Share this link so scorers and teammates can find your profile.',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Theme.of(sheetContext).colorScheme.onSurfaceVariant,
                 ),
               ),
-            ),
-            const SizedBox(height: 16),
-            FilledButton.icon(
-              onPressed: () async {
-                await Clipboard.setData(ClipboardData(text: _profileLink));
-                if (sheetContext.mounted) Navigator.pop(sheetContext);
-                if (mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Profile link copied')),
-                  );
-                }
-              },
-              icon: const Icon(Icons.copy_rounded),
-              label: const Text('Copy link'),
-            ),
-          ],
+              const SizedBox(height: 16),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: Theme.of(sheetContext).colorScheme.surfaceContainerHigh,
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: SelectableText(
+                  _profileLink,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                onPressed: () async {
+                  await Clipboard.setData(ClipboardData(text: _profileLink));
+                  if (sheetContext.mounted) Navigator.pop(sheetContext);
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Profile link copied')),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.copy_rounded),
+                label: const Text('Copy link'),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -310,126 +315,132 @@ class _CricketProfileScreenState extends State<CricketProfileScreen> {
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
-      builder: (sheetContext) => Padding(
-        padding: EdgeInsets.only(
-          bottom: MediaQuery.viewInsetsOf(sheetContext).bottom,
-        ),
-        child: StatefulBuilder(
-          builder: (sheetContext, setSheetState) => SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Edit cricket profile',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-                ),
-                const SizedBox(height: 14),
-                TextField(
-                  controller: name,
-                  textCapitalization: TextCapitalization.words,
-                  decoration: const InputDecoration(labelText: 'Display name'),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: city,
-                  textCapitalization: TextCapitalization.words,
-                  decoration: const InputDecoration(labelText: 'Location'),
-                ),
-                const SizedBox(height: 10),
-                DropdownButtonFormField<String>(
-                  initialValue: role.isEmpty ? null : role,
-                  decoration: const InputDecoration(labelText: 'Playing role'),
-                  items: [
-                    for (final value in roles)
-                      DropdownMenuItem(value: value, child: Text(value)),
-                  ],
-                  onChanged: (value) => setSheetState(() => role = value ?? ''),
-                ),
-                const SizedBox(height: 10),
-                DropdownButtonFormField<String>(
-                  initialValue: batting.isEmpty ? null : batting,
-                  decoration: const InputDecoration(labelText: 'Batting style'),
-                  items: [
-                    for (final value in battingStyles)
-                      DropdownMenuItem(value: value, child: Text(value)),
-                  ],
-                  onChanged: (value) =>
-                      setSheetState(() => batting = value ?? ''),
-                ),
-                const SizedBox(height: 10),
-                DropdownButtonFormField<String>(
-                  initialValue: bowling.isEmpty ? null : bowling,
-                  decoration: const InputDecoration(labelText: 'Bowling style'),
-                  items: [
-                    for (final value in bowlingStyles)
-                      DropdownMenuItem(value: value, child: Text(value)),
-                  ],
-                  onChanged: (value) =>
-                      setSheetState(() => bowling = value ?? ''),
-                ),
-                const SizedBox(height: 10),
-                DropdownButtonFormField<String>(
-                  initialValue: playerId.isEmpty ? null : playerId,
-                  isExpanded: true,
-                  decoration: const InputDecoration(
-                    labelText: 'Scorer player',
-                    helperText: 'Links match scorecards to your account',
+      builder: (sheetContext) => SafeArea(
+        top: false,
+        child: DisposeOnClose(
+          notifiers: [name, city, bio, avatar],
+          child: Padding(
+          padding: EdgeInsets.only(
+            bottom: MediaQuery.viewInsetsOf(sheetContext).bottom,
+          ),
+          child: StatefulBuilder(
+            builder: (sheetContext, setSheetState) => SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Edit cricket profile',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
                   ),
-                  items: [
-                    const DropdownMenuItem(
-                      value: '',
-                      child: Text('Not linked'),
+                  const SizedBox(height: 14),
+                  TextField(
+                    controller: name,
+                    textCapitalization: TextCapitalization.words,
+                    decoration: const InputDecoration(labelText: 'Display name'),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: city,
+                    textCapitalization: TextCapitalization.words,
+                    decoration: const InputDecoration(labelText: 'Location'),
+                  ),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<String>(
+                    initialValue: role.isEmpty ? null : role,
+                    decoration: const InputDecoration(labelText: 'Playing role'),
+                    items: [
+                      for (final value in roles)
+                        DropdownMenuItem(value: value, child: Text(value)),
+                    ],
+                    onChanged: (value) => setSheetState(() => role = value ?? ''),
+                  ),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<String>(
+                    initialValue: batting.isEmpty ? null : batting,
+                    decoration: const InputDecoration(labelText: 'Batting style'),
+                    items: [
+                      for (final value in battingStyles)
+                        DropdownMenuItem(value: value, child: Text(value)),
+                    ],
+                    onChanged: (value) =>
+                        setSheetState(() => batting = value ?? ''),
+                  ),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<String>(
+                    initialValue: bowling.isEmpty ? null : bowling,
+                    decoration: const InputDecoration(labelText: 'Bowling style'),
+                    items: [
+                      for (final value in bowlingStyles)
+                        DropdownMenuItem(value: value, child: Text(value)),
+                    ],
+                    onChanged: (value) =>
+                        setSheetState(() => bowling = value ?? ''),
+                  ),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<String>(
+                    initialValue: playerId.isEmpty ? null : playerId,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Scorer player',
+                      helperText: 'Links match scorecards to your account',
                     ),
-                    for (final player in players)
-                      DropdownMenuItem(
-                        value: player.id,
-                        child: Text(
-                          player.teamId == null
-                              ? player.name
-                              : '${player.name} · ${_teams[player.teamId]?.shortName ?? ''}',
-                          overflow: TextOverflow.ellipsis,
+                    items: [
+                      const DropdownMenuItem(
+                        value: '',
+                        child: Text('Not linked'),
+                      ),
+                      for (final player in players)
+                        DropdownMenuItem(
+                          value: player.id,
+                          child: Text(
+                            player.teamId == null
+                                ? player.name
+                                : '${player.name} · ${_teams[player.teamId]?.shortName ?? ''}',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                    ],
+                    onChanged: (value) =>
+                        setSheetState(() => playerId = value ?? ''),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: bio,
+                    maxLines: 2,
+                    maxLength: 280,
+                    decoration: const InputDecoration(labelText: 'Cricket bio'),
+                  ),
+                  TextField(
+                    controller: avatar,
+                    keyboardType: TextInputType.url,
+                    decoration: const InputDecoration(
+                      labelText: 'Photo URL (optional)',
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () => Navigator.pop(sheetContext, false),
+                          child: const Text('Cancel'),
                         ),
                       ),
-                  ],
-                  onChanged: (value) =>
-                      setSheetState(() => playerId = value ?? ''),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: bio,
-                  maxLines: 2,
-                  maxLength: 280,
-                  decoration: const InputDecoration(labelText: 'Cricket bio'),
-                ),
-                TextField(
-                  controller: avatar,
-                  keyboardType: TextInputType.url,
-                  decoration: const InputDecoration(
-                    labelText: 'Photo URL (optional)',
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: FilledButton(
+                          onPressed: () => Navigator.pop(sheetContext, true),
+                          child: const Text('Save'),
+                        ),
+                      ),
+                    ],
                   ),
-                ),
-                const SizedBox(height: 18),
-                Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: () => Navigator.pop(sheetContext, false),
-                        child: const Text('Cancel'),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: FilledButton(
-                        onPressed: () => Navigator.pop(sheetContext, true),
-                        child: const Text('Save'),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
+                ],
+              ),
             ),
           ),
+        ),
         ),
       ),
     );
@@ -467,10 +478,6 @@ class _CricketProfileScreenState extends State<CricketProfileScreen> {
         }
       }
     }
-    name.dispose();
-    city.dispose();
-    bio.dispose();
-    avatar.dispose();
   }
 
   Future<void> _toggleFollow(DiscoveryUser user) async {
