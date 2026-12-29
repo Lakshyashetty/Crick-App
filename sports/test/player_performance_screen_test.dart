@@ -150,7 +150,7 @@ void main() {
     expect(find.text('Strike rate'), findsOneWidget);
     expect(find.text('Playing style'), findsOneWidget);
     expect(find.text('Shots analysis'), findsOneWidget);
-    expect(find.text('Wagon wheel'), findsOneWidget);
+    expect(find.text('Wagon wheel'), findsNothing);
   });
 
   testWidgets('bowling tab renders figures and career card', (tester) async {

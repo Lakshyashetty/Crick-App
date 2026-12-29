@@ -665,6 +665,19 @@ export function createPgStore() {
         [cityKey, words.map((word) => `%${word}%`), limit],
       ),
 
+    /** Matches played (live or finished) per venue text, e.g. "Sector 9 Charkop, Mumbai". */
+    venueMatchCounts: () =>
+      many(
+        `SELECT venue, COUNT(*)::int AS n
+           FROM matches
+          WHERE status IN ('live', 'completed') AND venue <> ''
+          GROUP BY venue`,
+      ),
+    hiddenGroundKeys: async () =>
+      (await many('SELECT city_key, name_key FROM grounds WHERE hidden')).map(
+        (r) => `${r.city_key}|${r.name_key}`,
+      ),
+
     /* ----------------------------------------------------------- matches */
     getMatch: (id) => one('SELECT * FROM matches WHERE id = $1', [id]),
 

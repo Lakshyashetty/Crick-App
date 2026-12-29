@@ -761,6 +761,18 @@ export function createMemoryStore() {
       );
     },
 
+    async venueMatchCounts() {
+      const counts = new Map();
+      for (const m of state.matches) {
+        if (!['live', 'completed'].includes(m.status) || !m.venue) continue;
+        counts.set(m.venue, (counts.get(m.venue) || 0) + 1);
+      }
+      return [...counts].map(([venue, n]) => ({ venue, n }));
+    },
+    async hiddenGroundKeys() {
+      return state.grounds.filter((g) => g.hidden).map((g) => `${g.city_key}|${g.name_key}`);
+    },
+
     /* matches */
     async getMatch(id) {
       return clone(state.matches.find((m) => m.id === id)) || null;

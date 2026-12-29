@@ -19,6 +19,7 @@ class _MatchSetupScreenState extends State<MatchSetupScreen> {
   int _selectedTournament = 0;
   List<_TournamentPreview> _tournaments = const [];
   bool _loading = true;
+  bool _failed = false;
   bool _started = false;
 
   @override
@@ -31,12 +32,23 @@ class _MatchSetupScreenState extends State<MatchSetupScreen> {
 
   Future<void> _load() async {
     final app = AppScope.of(context);
+    if (_failed || !_loading) {
+      setState(() {
+        _failed = false;
+        _loading = true;
+      });
+    }
     var items = const <Tournament>[];
+    var failed = false;
     if (app.session != null) {
       try {
-        items = await withV1AuthRetry(app, (token) => TournamentApi().list(token));
+        // A slow server should not leave the spinner turning for long.
+        items = await withV1AuthRetry(
+          app,
+          (token) => TournamentApi().list(token),
+        ).timeout(const Duration(seconds: 15));
       } catch (_) {
-        // The empty list offers a single match instead.
+        failed = true;
       }
     }
     if (!mounted) return;
@@ -45,11 +57,27 @@ class _MatchSetupScreenState extends State<MatchSetupScreen> {
         for (final item in items)
           _TournamentPreview(item.id, item.name, item.city, flowShortName(item.name)),
       ];
+      _failed = failed;
       _loading = false;
     });
   }
 
   void _next() {
+    if (_mode == StartMatchMode.tournament && (_loading || _failed)) {
+      // Without the list a tournament match would quietly become a single match.
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              _loading
+                  ? 'Your tournaments are still loading.'
+                  : 'Your tournaments could not be loaded. Tap Try again, or choose Individual.',
+            ),
+          ),
+        );
+      return;
+    }
     final inTournament =
         _mode == StartMatchMode.tournament && _tournaments.isNotEmpty;
     final draft = StartMatchDraft(
@@ -224,6 +252,22 @@ class _MatchSetupScreenState extends State<MatchSetupScreen> {
           const Padding(
             padding: EdgeInsets.all(24),
             child: Center(child: CircularProgressIndicator()),
+          )
+        else if (_failed)
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Your tournaments could not be loaded. Check the connection and try again.',
+                style: AppText.bodySm.copyWith(color: AppColors.textMuted),
+              ),
+              const SizedBox(height: 8),
+              TextButton.icon(
+                onPressed: _load,
+                icon: const Icon(Icons.refresh_rounded),
+                label: const Text('Try again'),
+              ),
+            ],
           )
         else if (_tournaments.isEmpty)
           Text(

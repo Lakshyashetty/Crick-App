@@ -60,3 +60,42 @@ test('OpenStreetMap results become clean ground rows', () => {
   ]);
   assert.match(overpassQuery(CITIES.Mumbai), /around:25000,19\.076,72\.8777/);
 });
+
+test('the ground list shows how many matches were played at each ground', async (t) => {
+  const store = createMemoryStore();
+  const app = await startTestApp({ store, otpRandomInt: () => 123456 });
+  t.after(() => app.close());
+  const sent = await app.request('POST', '/auth/otp/send', { body: { phone: '9876543210' } });
+  const { accessToken: token } = (
+    await app.request('POST', '/auth/otp/verify', { body: { challengeId: sent.body.challengeId, code: '123456' } })
+  ).body;
+  await app.request('POST', '/grounds', { token, body: { name: 'Sector 9 Charkop', city: 'Mumbai' } });
+  await app.request('POST', '/grounds', { token, body: { name: 'Lake Maidan', city: 'Mumbai' } });
+  store.__state.grounds.push({
+    id: 'gr_hidden', name: 'Closed Ground', name_key: 'closed ground', city: 'Mumbai',
+    city_key: 'mumbai', pitch: '', source: 'user', hidden: true, created_at: 1,
+  });
+  let n = 0;
+  const played = (venue, status = 'completed') =>
+    store.__state.matches.push({ id: `m${++n}`, venue, status, overs: 20, created_at: n });
+  played('Sector 9 Charkop, Mumbai');
+  played('sec-9 charkop, mumbai', 'live');
+  played('Sector 9 Charkop, Mumbai', 'setup'); // not played yet
+  played('Sector 9 Charkop, Mumbai', 'abandoned');
+  for (let i = 0; i < 4; i++) played('Wankhede Stadium, Mumbai');
+  played('Call 9876543210, Mumbai');
+  played('Closed Ground, Mumbai');
+  played('Shivaji Park, Pune');
+  played('Shivaji Park');
+
+  const search = async (q) =>
+    (await app.request('GET', `/grounds?${new URLSearchParams(q)}`)).body.items.map((g) => `${g.name}/${g.city}:${g.matches}`);
+  assert.deepEqual(await search({ city: 'Mumbai' }), [
+    'Wankhede Stadium/Mumbai:4',
+    'Sector 9 Charkop/Mumbai:2',
+    'Lake Maidan/Mumbai:0',
+  ]);
+  assert.deepEqual(await search({ city: 'Mumbai', q: 'wank' }), ['Wankhede Stadium/Mumbai:4']);
+  assert.deepEqual(await search({ q: 'shivaji' }), ['Shivaji Park/Pune:1']);
+  assert.deepEqual(await search({ city: 'Pune' }), ['Shivaji Park/Pune:1']);
+});
