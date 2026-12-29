@@ -229,6 +229,18 @@ export async function initDb() {
  */
 const MIGRATION_LOCK_KEY = 74319021;
 
+const sha256 = (text) => createHash('sha256').update(text).digest('hex');
+
+/**
+ * True when a recorded checksum belongs to the same SQL with other line
+ * endings. Git on Windows (core.autocrlf) rewrites migration files with CRLF
+ * after a pull, which changes the bytes but not the SQL.
+ */
+export function sameMigrationText(recorded, sql) {
+  const lf = sql.replace(/\r\n/g, '\n');
+  return recorded === sha256(lf) || recorded === sha256(lf.replace(/\n/g, '\r\n'));
+}
+
 export async function runMigrations({ log = console } = {}) {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -265,9 +277,12 @@ export async function runMigrations({ log = console } = {}) {
   const pending = [];
   for (const file of files) {
     const sql = readFileSync(join(migrationsDir, file), 'utf8');
-    const checksum = createHash('sha256').update(sql).digest('hex');
+    const checksum = sha256(sql);
     if (appliedMap.has(file)) {
       if (appliedMap.get(file) !== checksum) {
+        // Only the line endings differ (for example after a git pull on
+        // Windows): the SQL is the same, so nothing needs to run again.
+        if (sameMigrationText(appliedMap.get(file), sql)) continue;
         if (legacyRepairable(file)) {
           log.warn?.(`[db] updating recorded checksum for legacy migration ${file}`);
           await pool.query('UPDATE schema_migrations SET checksum = $1 WHERE filename = $2', [
