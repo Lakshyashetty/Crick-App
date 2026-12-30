@@ -9,6 +9,7 @@
     "dev": "node --no-warnings --watch src/index.js",
     "seed": "node --no-warnings src/seed.js",
     "admin:create": "node --no-warnings src/v1/admin_bootstrap.js",
+    "loadtest": "node --no-warnings scripts/loadtest.mjs",
     "test": "node --test \"test/**/*.test.js\""
   },
   "dependencies": {
