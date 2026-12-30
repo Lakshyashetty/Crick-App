@@ -1,6 +1,5 @@
 ﻿import { Router } from 'express';
 import bcrypt from 'bcryptjs';
-import { createClient } from '@supabase/supabase-js';
 import { many, newId, newMatchId, now, one, pool, q } from './db.js';
 import { sideDb } from './sideDb.js';
 import { requireAdmin, requireAuth, signUser, ADMIN_KEY, verifyDeviceToken, verifyUserToken } from './auth.js';
@@ -1743,54 +1742,14 @@ api.post('/matches/:id/graphic', requireMatchControl, h(async (req, res) => {
 }));
 
 /**
- * Supabase Realtime â†’ overlay. The app writes through this backend, so the
- * direct broadcast above is already fast; this also catches writes made
- * elsewhere (admin panel, SQL editor) and forwards them to the OBS overlay.
+ * Realtime fan-out. Crick-App uses direct PostgreSQL (no Supabase Realtime):
+ * every write goes through this backend, so the inline broadcast() calls in
+ * the routes below already push each change to the OBS overlay SSE streams.
+ * Kept as a named export so the boot sequence stays the same.
  */
 export function startRealtime() {
-  const url = process.env.SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !key) {
-    console.log('Realtime disabled (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing)');
-    return null;
-  }
-
-  const supabase = createClient(url, key, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
-
-  const emit = async (matchId) => {
-    if (!matchId) return;
-    const match = await matchRow(matchId);
-    if (!match) return;
-    broadcast(matchId, await liveView(match, sideDb));
-  };
-
-  const channel = supabase
-    .channel('crikapp-overlay')
-    .on(
-      'postgres_changes',
-      { event: 'UPDATE', schema: 'public', table: 'matches' },
-      (payload) => emit(payload.new?.id),
-    )
-    .on(
-      'postgres_changes',
-      { event: 'INSERT', schema: 'public', table: 'matches' },
-      (payload) => emit(payload.new?.id),
-    )
-    .on(
-      'postgres_changes',
-      { event: 'INSERT', schema: 'public', table: 'ball_events' },
-      async (payload) => {
-        const row = await one('SELECT match_id FROM innings WHERE id = $1', [
-          payload.new?.innings_id,
-        ]);
-        emit(row?.match_id);
-      },
-    )
-    .subscribe((status) => console.log('Realtime', status));
-
-  return channel;
+  console.log('Realtime: direct SSE broadcast (PostgreSQL, no Supabase)');
+  return null;
 }
 
 api.post('/matches/:id/balls', requireMatchControl, manual(async (req, res) => {

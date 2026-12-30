@@ -11,7 +11,7 @@ const { Pool, types } = pg;
 types.setTypeParser(20, (value) => Number(value));
 
 if (!process.env.DATABASE_URL) {
-  console.error('DATABASE_URL is missing. Put your Supabase connection string in backend/.env');
+  console.error('DATABASE_URL is missing. Put your PostgreSQL connection string in backend/.env');
   process.exit(1);
 }
 
@@ -207,29 +207,6 @@ export async function initDb() {
 
     -- Flutter colours are 32-bit ARGB (0xFF...), which overflows INTEGER.
     ALTER TABLE teams ALTER COLUMN color TYPE BIGINT;
-
-    -- Supabase Realtime (Postgres Changes) needs the tables in the publication.
-    ALTER TABLE matches REPLICA IDENTITY FULL;
-    ALTER TABLE ball_events REPLICA IDENTITY FULL;
-    GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
-    GRANT SELECT ON ALL TABLES IN SCHEMA public TO anon, authenticated, service_role;
-    DO $$
-    BEGIN
-      IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
-        IF NOT EXISTS (
-          SELECT 1 FROM pg_publication_tables
-          WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'matches'
-        ) THEN
-          ALTER PUBLICATION supabase_realtime ADD TABLE public.matches;
-        END IF;
-        IF NOT EXISTS (
-          SELECT 1 FROM pg_publication_tables
-          WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'ball_events'
-        ) THEN
-          ALTER PUBLICATION supabase_realtime ADD TABLE public.ball_events;
-        END IF;
-      END IF;
-    END $$;
   `);
 
   await runMigrations();

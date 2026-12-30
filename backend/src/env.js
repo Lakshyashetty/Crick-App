@@ -9,7 +9,9 @@ import { fileURLToPath } from 'node:url';
 const envPath = join(dirname(fileURLToPath(import.meta.url)), '..', '.env');
 
 if (existsSync(envPath)) {
-  for (const rawLine of readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+  // Strip a UTF-8 BOM (some Windows editors add one) so the first key still parses.
+  const contents = readFileSync(envPath, 'utf8').replace(/^\uFEFF/, '');
+  for (const rawLine of contents.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
     const match = line.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);

@@ -10,12 +10,16 @@ services:
     envVars:
       - key: NODE_VERSION
         value: "22"
-      # Neon Postgres connection string (backend/src/db.js).
+      # Direct PostgreSQL connection string — same database as Cricket Motion
+      # Studio (backend/src/db.js). Realtime uses the built-in SSE broadcast.
       - key: DATABASE_URL
         sync: false
-      # Supabase storage (backend/src/routes.js).
+      - key: PGSSL
+        value: "1"
+      # Tournament photos only (backend/src/v1/mediaStorage.js). Without them the
+      # gallery stays empty and everything else works.
       - key: SUPABASE_URL
-        value: "https://cikgutmxtqlnofyybkoh.supabase.co"
+        sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
       - key: JWT_SECRET
