@@ -164,7 +164,7 @@ class _HomeScreenState extends State<HomeScreen>
     final scores = <String, Map<String, LiveScore>>{};
     final toScore = [
       ...matches.where((m) => m.status == MatchStatus.live),
-      ...matches.where((m) => m.status == MatchStatus.completed).take(6),
+      ...matches.where((m) => m.isOver).take(6),
     ];
     for (final m in toScore) {
       final innings = await reader.all(m);
@@ -227,7 +227,7 @@ class _HomeScreenState extends State<HomeScreen>
   Future<void> _showNotifications() async {
     final live = _matches.where((m) => m.status == MatchStatus.live).toList();
     final recent = _matches
-        .where((m) => m.status == MatchStatus.completed)
+        .where((m) => m.isOver)
         .take(3)
         .toList();
     final tiles = <Widget>[];
@@ -298,6 +298,7 @@ class _HomeScreenState extends State<HomeScreen>
             .where(
               (i) =>
                   isMessageUpdate(i) ||
+                  isScorerInvite(i) ||
                   isTournamentUpdate(i) ||
                   i.type == 'follow' ||
                   i.type == 'team.member_left',
@@ -312,6 +313,17 @@ class _HomeScreenState extends State<HomeScreen>
         }
         // Team entry updates come first: they usually need an answer.
         tiles.insertAll(0, [
+          for (final item in social.where(isScorerInvite).take(2))
+            _NotificationTile(
+              icon: Icons.edit_note_rounded,
+              color: AppColors.teal,
+              title: item.title,
+              body: item.message,
+              onTap: () {
+                Navigator.of(context).pop();
+                openScorerInvite(context, item);
+              },
+            ),
           for (final item in social.where(isMessageUpdate).take(3))
             _NotificationTile(
               icon: Icons.chat_bubble_outline_rounded,
@@ -568,6 +580,7 @@ class _HomeScreenState extends State<HomeScreen>
 
   String _tossLine(Match match) {
     if (match.resultText.isNotEmpty) return match.resultText;
+    if (match.details.tossOpen) return 'The toss is still to come.';
     final toss = _team(match.tossWinnerId)?.name ?? 'Toss winner';
     final decision = match.tossDecision == TossDecision.bat ? 'bat' : 'bowl';
     return '$toss won the toss and elected to $decision.';
@@ -619,7 +632,7 @@ class _HomeScreenState extends State<HomeScreen>
     final state = AppScope.of(context);
     final live = _matches.where((m) => m.status == MatchStatus.live).toList();
     final recent = _matches
-        .where((m) => m.status == MatchStatus.completed)
+        .where((m) => m.isOver)
         .take(6)
         .toList();
 
@@ -780,7 +793,7 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  Widget _liveBadge() {
+  Widget _liveBadge([String label = 'LIVE']) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       decoration: BoxDecoration(
@@ -800,7 +813,7 @@ class _HomeScreenState extends State<HomeScreen>
           ),
           const SizedBox(width: 4),
           Text(
-            'LIVE',
+            label,
             style: AppText.labelMd.copyWith(
               color: AppColors.onLiveRedContainer,
               fontWeight: FontWeight.w600,
@@ -888,7 +901,7 @@ class _HomeScreenState extends State<HomeScreen>
             children: [
               Row(
                 children: [
-                  _liveBadge(),
+                  _liveBadge(match.liveLabel),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(

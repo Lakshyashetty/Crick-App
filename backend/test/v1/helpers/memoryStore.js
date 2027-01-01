@@ -88,6 +88,7 @@ export function createMemoryStore() {
     adminUsers: [],
     adminSessions: [],
     teamMemberships: [],
+    matchScorers: [],
     teamInvitations: [],
     tournamentMembers: [],
     matchPlayers: [],
@@ -336,6 +337,10 @@ export function createMemoryStore() {
     },
 
     /* players */
+    async findUserOfPlayer(playerId) {
+      const link = state.teamMemberships.find((m) => m.player_id === playerId && m.state === 'active' && m.user_id);
+      return link ? this.findUserById(link.user_id) : null;
+    },
     async getPlayer(id) {
       return clone(state.players.find((p) => p.id === id)) || null;
     },
@@ -1920,6 +1925,14 @@ export function createMemoryStore() {
         if ((await matchAccess({ store: this, user: { sub: userId }, match })).canScore) ids.push(match.id);
       }
       return ids;
+    },
+    async isMatchScorer(matchId, userId) {
+      return state.matchScorers.some((row) => row.match_id === matchId && row.user_id === userId);
+    },
+    async addMatchScorer({ matchId, userId, addedBy, at }) {
+      if (await this.isMatchScorer(matchId, userId)) return false;
+      state.matchScorers.push({ match_id: matchId, user_id: userId, added_by: addedBy, created_at: at });
+      return true;
     },
     async countMatchPlayers(ids) {
       const counts = new Map();

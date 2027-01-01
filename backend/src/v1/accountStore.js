@@ -20,6 +20,7 @@ const PERSONAL = [
   ['whatsapp_consents', 'user_id'],
   ['broadcast_devices', 'user_id'],
   ['scorer_leases', 'scorer_user_id'],
+  ['match_scorers', 'user_id'],
   ['team_memberships', 'user_id'],
   ['player_claims', 'user_id'],
   ['tournament_members', 'user_id'],

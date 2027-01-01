@@ -37,8 +37,16 @@ class AuthSession {
 bool isAllowedPendingRoute(String? route) {
   if (route == null) return false;
   return RegExp(
-    r'^/(t/[A-Za-z0-9_-]{1,64}|p/[A-Za-z0-9_.-]{1,40}|invite/(?:(?:team|tournament)/)?[A-Za-z0-9_-]{1,128}|m/[A-Za-z0-9_-]{1,64})$',
+    r'^/(t/[A-Za-z0-9_-]{1,64}|p/[A-Za-z0-9_.-]{1,40}|invite/(?:(?:team|tournament)/)?[A-Za-z0-9_-]{1,128}|m/[A-Za-z0-9_-]{1,64}(?:\?scorer=[A-Za-z0-9._-]{1,64})?)$',
   ).hasMatch(route);
+}
+
+/// The place in the app that [link] opens. Only the code of a scorer's QR
+/// code is kept from what follows the question mark.
+String routeOfLink(Uri? link) {
+  if (link == null) return '';
+  final code = link.queryParameters['scorer'] ?? '';
+  return code.isEmpty ? link.path : '${link.path}?scorer=$code';
 }
 
 /// App-wide state: session (v1 OTP or legacy scorer/OBS), guest mode,

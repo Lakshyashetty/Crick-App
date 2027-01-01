@@ -769,7 +769,7 @@ class _CricketProfileScreenState extends State<CricketProfileScreen> {
     final filtered = matches.where((match) {
       return switch (_matchFilter) {
         1 => match.status == MatchStatus.live,
-        2 => match.status == MatchStatus.completed,
+        2 => match.isOver,
         _ => true,
       };
     }).where((match) {
@@ -2201,7 +2201,9 @@ class _ProfileMatchCard extends StatelessWidget {
                   ),
                   const SizedBox(width: 8),
                   if (isLive)
-                    Pill(text: 'LIVE', color: AppColors.red, dot: true)
+                    Pill(text: match.liveLabel, color: AppColors.red, dot: true)
+                  else if (match.status == MatchStatus.abandoned)
+                    Pill(text: 'ABANDONED', color: AppColors.grey)
                   else if (isResult)
                     Pill(text: 'RESULT', color: AppColors.green)
                   else

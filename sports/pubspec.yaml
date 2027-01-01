@@ -38,6 +38,8 @@ flutter:
     - assets/branding/logo.png
     - assets/balls/
     - assets/live/
+    - assets/match/
+    - assets/match/icons/
   fonts:
     - family: InstrumentSans
       fonts:

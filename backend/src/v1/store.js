@@ -176,7 +176,8 @@ const HIGHLIGHT_SELECT = `
       SELECT i.number AS innings_number,
              (SELECT COUNT(*)::int FROM ball_events x
                WHERE x.innings_id = e.innings_id AND x.seq < e.seq AND x.voided_at IS NULL
-                 AND x.extra_type NOT IN ('wide', 'noBall')) AS legal_before
+                 AND (x.extra_type NOT IN ('wide', 'noBall', 'penalty')
+                      OR (x.extra_type <> 'penalty' AND x.details->>'legal' = 'true'))) AS legal_before
         FROM ball_events e JOIN innings i ON i.id = e.innings_id
        WHERE e.id = h.ball_ref AND i.match_id = h.match_id
     ) ball ON TRUE
@@ -213,6 +214,12 @@ export function createPgStore(db = { q, one, many }) {
     updateUser: (id, fields) => updateAllowlisted('users', id, fields, USER_COLUMNS),
 
     /* ----------------------------------------------------------- players */
+    findUserOfPlayer: (playerId) =>
+      one(
+        `SELECT u.* FROM team_memberships m JOIN users u ON u.id = m.user_id
+          WHERE m.player_id = $1 AND m.state = 'active' LIMIT 1`,
+        [playerId],
+      ),
     getPlayer: (id) => one('SELECT id, name, role, team_id FROM players WHERE id = $1', [id]),
     createPlayer: (row) =>
       one(
@@ -2016,7 +2023,8 @@ export function createPgStore(db = { q, one, many }) {
              FROM matches m
              LEFT JOIN tournaments t ON t.id = m.tournament_id
             WHERE m.status IN ('setup', 'live')
-              AND CASE
+              AND (EXISTS (SELECT 1 FROM match_scorers s WHERE s.match_id = m.id AND s.user_id = $1)
+              OR CASE
                 WHEN t.id IS NULL THEN m.created_by = $1
                 ELSE COALESCE(NULLIF(t.owner_user_id, ''), t.created_by) = $1
                   OR EXISTS (
@@ -2027,10 +2035,21 @@ export function createPgStore(db = { q, one, many }) {
                            SELECT 1 FROM tournament_permissions p
                             WHERE p.tournament_member_id = mem.id AND p.granted
                               AND p.permission_key IN ('manage_tournament', 'manage_fixtures', 'score_matches')))))
-              END`,
+              END)`,
           [userId],
         )
       ).map((row) => row.id),
+    isMatchScorer: async (matchId, userId) =>
+      Boolean(await one('SELECT 1 FROM match_scorers WHERE match_id = $1 AND user_id = $2', [matchId, userId])),
+    /** True when the person was not a scorer of the match before. */
+    addMatchScorer: async ({ matchId, userId, addedBy, at }) =>
+      Boolean(
+        await one(
+          `INSERT INTO match_scorers (match_id, user_id, added_by, created_at) VALUES ($1,$2,$3,$4)
+           ON CONFLICT (match_id, user_id) DO NOTHING RETURNING user_id`,
+          [matchId, userId, addedBy, at],
+        ),
+      ),
     countMatchPlayers: (ids) =>
       ids?.length
         ? many(

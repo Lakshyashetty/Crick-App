@@ -33,6 +33,7 @@ import { registerTeamAndTournamentRoutes } from './teamRoutes.js';
 import { registerTournamentCollabRoutes } from './tournamentCollabRoutes.js';
 import { registerFixtureRoutes } from './fixtureRoutes.js';
 import { registerScoringRoutes } from './scoringRoutes.js';
+import { registerScorerInviteRoutes } from './scorerInvites.js';
 import { registerPhase8Routes } from './officialsRoutes.js';
 import { createOutboxService } from './outbox.js';
 import { createRegistrationWaitlist } from './registrationWaitlist.js';
@@ -364,6 +365,16 @@ export function createV1Router({
     env,
     outbox,
     onScoreCommitted,
+  });
+
+  registerScorerInviteRoutes(router, {
+    store,
+    requireAuth: sessions.requireAuth,
+    audit,
+    now,
+    env,
+    outbox,
+    publicBase,
   });
 
   registerPhase8Routes(router, {
