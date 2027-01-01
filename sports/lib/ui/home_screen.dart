@@ -11,7 +11,7 @@ import '../data/team_access.dart';
 import '../domain/live_score.dart';
 import '../state/app_state.dart';
 import '../state/unread.dart';
-import 'community_posts_screen.dart';
+
 import 'community_screen.dart';
 import 'create_team_screen.dart';
 import 'discover_screen.dart';
@@ -19,6 +19,7 @@ import 'go_live_chooser.dart';
 import 'help_screen.dart';
 import 'profile_screen.dart';
 import 'live_videos.dart';
+import 'looking_screen.dart';
 import 'match_center_screen.dart';
 import 'match_page.dart';
 import 'match_setup_screen.dart';
@@ -28,6 +29,7 @@ import 'recent_results_row.dart';
 import 'round_header_button.dart';
 import 'skeletons.dart';
 import 'staggered.dart';
+import 'stories_row.dart';
 import 'teams_screen.dart';
 import 'theme.dart';
 import 'search_screen.dart';
@@ -103,6 +105,7 @@ class _HomeScreenState extends State<HomeScreen>
   final _createAnchorKey = GlobalKey();
   late final AnimationController _pressController;
   late final Animation<double> _pressScale;
+  final _stories = GlobalKey<StoriesRowState>();
   bool _createMenuOpen = false;
   List<Match> _matches = [];
   List<Team> _teams = [];
@@ -157,6 +160,7 @@ class _HomeScreenState extends State<HomeScreen>
     final repo = app.repository;
     unawaited(ScoringLock.refreshMine(repo.client));
     unawaited(TeamAccess.refresh(repo.client));
+    unawaited(_stories.currentState?.refresh());
     final results = await Future.wait([repo.getMatches(), repo.getTeams()]);
     final matches = results[0] as List<Match>;
     final feed = await SocialStore().posts();
@@ -570,7 +574,7 @@ class _HomeScreenState extends State<HomeScreen>
         _open(const CreateTeamScreen(), fromBottom: true);
       case _HomeCreateAction.lookingFor:
         _open(
-          const CommunityPostsScreen(kind: PostKind.looking),
+          const LookingScreen(),
           fromBottom: true,
         );
       case _HomeCreateAction.help:
@@ -663,6 +667,10 @@ class _HomeScreenState extends State<HomeScreen>
                         bottom: AppLayout.navClearance,
                       ),
                       children: [
+                        StaggeredEntrance(
+                          index: 1,
+                          child: StoriesRow(key: _stories),
+                        ),
                         if (_loading)
                           const Padding(
                             padding: EdgeInsets.symmetric(horizontal: 16),
@@ -1405,7 +1413,9 @@ class _HomeScreenState extends State<HomeScreen>
               ),
               const SizedBox(height: 12),
               Text(
-                post.body.isEmpty ? post.title : post.body,
+                post.body.isEmpty || post.kind == PostKind.looking
+                    ? post.title
+                    : post.body,
                 style: AppText.bodyMd.copyWith(color: AppColors.textMuted),
               ),
               const SizedBox(height: 12),

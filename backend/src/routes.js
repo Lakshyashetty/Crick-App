@@ -399,20 +399,22 @@ const limitOvers = (value, min, max) => {
   return Math.min(Math.max(n, min), Math.max(min, max));
 };
 
-/** Both teams' players and anybody else who was picked for, or played in, this match. */
-const matchPeople = (match, db) =>
+/** Both teams' players and anybody else who was picked for, or played in, these matches. */
+const matchPeople = (matches, db) =>
   db.many(
     `SELECT id, name, team_id FROM players
       WHERE team_id = ANY($2::text[])
          OR id = ANY(ARRAY(
-              SELECT player_id FROM match_players WHERE match_id = $1
+              SELECT player_id FROM match_players WHERE match_id = ANY($1::text[])
               UNION
               SELECT person FROM innings i
                 JOIN ball_events e ON e.innings_id = i.id
                 CROSS JOIN LATERAL unnest(ARRAY[e.batter_id, e.non_striker_id, e.bowler_id, e.fielder_id, e.dismissed_player_id]) AS person
-               WHERE i.match_id = $1 AND person IS NOT NULL))`,
-    [match.id, [match.team_a_id, match.team_b_id]],
+               WHERE i.match_id = ANY($1::text[]) AND person IS NOT NULL))`,
+    [matches.map((m) => m.id), teamsOfMatches(matches)],
   );
+
+const teamsOfMatches = (matches) => [...new Set(matches.flatMap((m) => [m.team_a_id, m.team_b_id]))];
 
 /**
  * Team logos for the overlays, by team id. The phone does not send them with
@@ -852,18 +854,64 @@ const newestView = (matchId) => {
  * it at once (see broadcast).
  */
 const SAVED_VIEW_MS = 15_000;
+/** Nothing is scored in these any more; a change of the match itself still shows at once. */
+const OVER_VIEW_MS = 60_000;
 const savedViews = new Map();
-function savedView(match) {
+function keptView(match) {
+  const hit = savedViews.get(String(match.id));
+  const keep = ['completed', 'abandoned'].includes(match.status) ? OVER_VIEW_MS : SAVED_VIEW_MS;
+  return hit && hit.version === match.updated_at && now() - hit.at < keep ? hit.view : null;
+}
+
+function keepView(match, view) {
   const key = String(match.id);
-  const hit = savedViews.get(key);
-  if (hit && now() - hit.at < SAVED_VIEW_MS) return hit.view;
-  const view = liveView(match, sideDb);
-  if (savedViews.size > 500) savedViews.clear();
-  savedViews.set(key, { at: now(), view });
+  if (savedViews.size > 2000) savedViews.clear();
+  savedViews.set(key, { at: now(), version: match.updated_at, view });
   view.catch(() => {
     if (savedViews.get(key)?.view === view) savedViews.delete(key);
   });
   return view;
+}
+
+const savedView = (match) => keptView(match) ?? keepView(match, liveView(match, sideDb));
+
+/** So many matches are read from the database in one go. */
+const MATCHES_AT_ONCE = 50;
+
+/**
+ * A whole list of matches. Each match on its own takes several questions to
+ * the database, one after another; here the same few questions fetch them all.
+ * A save changes updated_at, so a match that was scored since is read again.
+ */
+async function listViews(rows) {
+  const missing = rows.filter((m) => !keptView(m));
+  for (let at = 0; at < missing.length; at += MATCHES_AT_ONCE) {
+    const some = missing.slice(at, at + MATCHES_AT_ONCE);
+    const reading = readMatches(some, sideDb);
+    for (const m of some) {
+      keepView(m, reading.then((found) => (found.has(m.id) ? viewOf(m, found.get(m.id)) : null)));
+    }
+  }
+  const views = await Promise.all(rows.map(savedView));
+
+  const noInnings = rows.filter((_, i) => !views[i]);
+  const teams = noInnings.length
+    ? await sideDb.many('SELECT id, name, short_name AS "shortName", color FROM teams WHERE id = ANY($1::text[])', [
+        teamsOfMatches(noInnings),
+      ])
+    : [];
+  const team = (id) => teams.find((t) => t.id === id) ?? null;
+  return rows.map((m, i) => views[i] ?? {
+    matchId: m.id,
+    status: m.status,
+    venue: m.venue,
+    overs: m.overs,
+    tournament: m.tournament || 'ActiScore League',
+    overlaySlug: m.overlay_slug || '',
+    overlayName: m.overlay_name || '',
+    teamA: team(m.team_a_id),
+    teamB: team(m.team_b_id),
+  });
 }
 
 async function viewerView(match) {
@@ -886,24 +934,53 @@ export const matchHooks = { changed: null, removed: null, store: null };
 
 /** [db]: sideDb for viewers, so that they never hold up a ball that is being saved. */
 async function liveView(match, db = { many }) {
-  const innings = await db.many('SELECT * FROM innings WHERE match_id = $1 ORDER BY number', [match.id]);
-  const current = innings.at(-1);
-  if (!current) return null;
+  const found = (await readMatches([match], db)).get(match.id);
+  return found ? viewOf(match, found) : null;
+}
+
+/** What [viewOf] needs of each match, by match id; matches without an innings are left out. */
+async function readMatches(matches, db) {
+  const inningsOfMatch = Map.groupBy(
+    await db.many('SELECT * FROM innings WHERE match_id = ANY($1::text[]) ORDER BY number', [matches.map((m) => m.id)]),
+    (i) => i.match_id,
+  );
+  const started = matches.filter((m) => inningsOfMatch.has(m.id));
+  if (!started.length) return new Map();
+  const shown = started.map((match) => {
+    const innings = inningsOfMatch.get(match.id);
+    return { match, current: innings.at(-1), first: innings.length > 1 ? innings[0] : null };
+  });
 
   // Everything below is independent, so it is read in one go.
-  const first = innings.length > 1 ? innings[0] : null;
   const [balls, people, teams, matchPlayers] = await Promise.all([
     db.many('SELECT * FROM ball_events WHERE innings_id = ANY($1::text[]) AND voided_at IS NULL ORDER BY seq', [
-      [current.id, ...(first ? [first.id] : [])],
+      shown.flatMap(({ current, first }) => [current.id, ...(first ? [first.id] : [])]),
     ]),
-    matchPeople(match, db),
+    matchPeople(started, db),
     db.many('SELECT id, name, short_name AS "shortName", color, logo_url AS logo FROM teams WHERE id = ANY($1::text[])', [
-      [match.team_a_id, match.team_b_id],
+      teamsOfMatches(started),
     ]),
-    db.many('SELECT * FROM match_players WHERE match_id = $1 ORDER BY batting_order', [match.id]),
+    db.many('SELECT * FROM match_players WHERE match_id = ANY($1::text[]) ORDER BY batting_order', [started.map((m) => m.id)]),
   ]);
-  const events = balls.filter((e) => e.innings_id === current.id);
-  const firstEvents = first ? balls.filter((e) => e.innings_id === first.id) : [];
+  const ballsOf = Map.groupBy(balls, (e) => e.innings_id);
+  const playersOf = Map.groupBy(matchPlayers, (p) => p.match_id);
+  return new Map(
+    shown.map(({ match, current, first }) => [
+      match.id,
+      {
+        current,
+        first,
+        events: ballsOf.get(current.id) ?? [],
+        firstEvents: (first && ballsOf.get(first.id)) ?? [],
+        people,
+        teams: teams.filter((t) => t.id === match.team_a_id || t.id === match.team_b_id),
+        matchPlayers: playersOf.get(match.id) ?? [],
+      },
+    ]),
+  );
+}
+
+function viewOf(match, { current, first, events, firstEvents, people, teams, matchPlayers }) {
   const [teamA, teamB] = [match.team_a_id, match.team_b_id].map((id) => teams.find((t) => t.id === id) ?? null);
   for (const team of teams) teamLogos.set(team.id, team.logo || '');
   const names = new Map(people.map((p) => [p.id, p.name]));
@@ -1532,22 +1609,7 @@ api.post('/teams', requireAuth, h(async (req, res) => {
 /* --------------------------------------------------------------------- matches */
 
 api.get('/matches', h(async (_req, res) => {
-  const rows = await many('SELECT * FROM matches ORDER BY created_at DESC');
-  const views = [];
-  for (const m of rows) {
-    views.push((await liveView(m, sideDb)) ?? {
-      matchId: m.id,
-      status: m.status,
-      venue: m.venue,
-      overs: m.overs,
-      tournament: m.tournament || 'ActiScore League',
-      overlaySlug: m.overlay_slug || '',
-      overlayName: m.overlay_name || '',
-      teamA: await teamById(m.team_a_id),
-      teamB: await teamById(m.team_b_id),
-    });
-  }
-  res.json(views);
+  res.json(await listViews(await sideDb.many('SELECT * FROM matches ORDER BY created_at DESC')));
 }));
 
 /** Lightweight match picker for the admin overlay/scoring tabs. */
@@ -2628,22 +2690,7 @@ api.delete('/admin/tickers/:id', requireAdmin, h(async (req, res) => {
 }));
 
 api.get('/admin/matches', requireAdmin, h(async (_req, res) => {
-  const rows = await many('SELECT * FROM matches ORDER BY created_at DESC');
-  const views = [];
-  for (const m of rows) {
-    views.push((await liveView(m, sideDb)) ?? {
-      matchId: m.id,
-      status: m.status,
-      venue: m.venue,
-      overs: m.overs,
-      tournament: m.tournament || 'ActiScore League',
-      overlaySlug: m.overlay_slug || '',
-      overlayName: m.overlay_name || '',
-      teamA: await teamById(m.team_a_id),
-      teamB: await teamById(m.team_b_id),
-    });
-  }
-  res.json(views);
+  res.json(await listViews(await sideDb.many('SELECT * FROM matches ORDER BY created_at DESC')));
 }));
 
 api.patch('/admin/matches/:id', requireAdmin, h(async (req, res) => {
@@ -2656,6 +2703,8 @@ api.patch('/admin/matches/:id', requireAdmin, h(async (req, res) => {
     [status, now(), req.params.id],
   );
   if (!updated) return res.status(404).json({ error: 'match not found' });
+  forgetView(req.params.id);
+  liveCache = null;
   res.json({ ok: true });
 }));
 

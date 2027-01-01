@@ -923,7 +923,7 @@ export function registerFixtureRoutes(router, { store, requireAuth, audit, now, 
       if (!fixture.team_a_id || !fixture.team_b_id || fixture.team_a_id === fixture.team_b_id) {
         throw ApiError.conflict('FIXTURE_INCOMPLETE', 'Both teams must be set before creating a match');
       }
-      const overs = req.body?.overs !== undefined ? validateInt(req.body.overs, 'overs', { min: 1, max: 200 }) : 20;
+      const overs = req.body?.overs !== undefined ? validateInt(req.body.overs, 'overs', { min: 1, max: 999 }) : 20;
       const created = await createLinkedMatch(req, tournament, fixture, overs);
       res.status(201).json({ ...created, linked: false });
     }),
@@ -990,7 +990,7 @@ export function registerFixtureRoutes(router, { store, requireAuth, audit, now, 
       }
       const teams = await store.listTeamsByIds([teamAId, teamBId]);
       if (teams.length !== 2) throw ApiError.validation('One or more teams do not exist', { field: 'teamAId' });
-      const overs = body.overs !== undefined ? validateInt(body.overs, 'overs', { min: 1, max: 200 }) : 20;
+      const overs = body.overs !== undefined ? validateInt(body.overs, 'overs', { min: 1, max: 999 }) : 20;
       const venue = body.venue ? validateString(body.venue, 'venue', { min: 1, max: 160 }) : '';
       // The round the organiser chose for it, such as "Semi Final".
       const round = body.round ? validateString(body.round, 'round', { min: 1, max: 60 }) : '';

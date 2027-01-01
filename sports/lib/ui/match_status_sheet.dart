@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'bowler_part.dart';
 import 'flow_widgets.dart';
 import 'start_match_shared.dart';
 
@@ -12,10 +13,10 @@ enum MatchPause {
   rain('Rain', Icons.thunderstorm_outlined),
   other('Other', Icons.more_horiz_rounded),
   // "Need help?"
-  mistake('Scoring mistake', Icons.edit_note_rounded),
+  mistake('Scoring mistake', Icons.warning_amber_rounded),
   changeScorer('Change scorer', Icons.switch_account_outlined),
-  problem('Facing problem', Icons.support_agent_outlined),
-  testing('Testing', Icons.science_outlined);
+  problem('Facing problem', Icons.contact_support_outlined),
+  testing('Testing', Icons.fact_check_outlined);
 
   const MatchPause(this.label, this.icon);
 
@@ -83,6 +84,12 @@ class _StatusSheetState extends State<_StatusSheet> {
     key: Key('pause-${pause.name}'),
     label: pause.label,
     icon: pause.icon,
+    picture: pause == MatchPause.stumps
+        ? StumpsIcon(
+            size: 28,
+            color: _pause == pause ? flowTeal : flowText,
+          )
+        : null,
     width: width,
     selected: _pause == pause,
     onTap: () => setState(() => _pause = pause),

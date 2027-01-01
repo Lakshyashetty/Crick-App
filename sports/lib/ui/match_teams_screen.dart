@@ -14,6 +14,7 @@ import '../data/scoring_results.dart';
 import '../data/squad_photos.dart';
 import '../data/tournament_api.dart';
 import '../state/app_state.dart';
+import 'coin_picture.dart';
 import 'flow_widgets.dart';
 import 'match_details_form.dart';
 import 'match_officials_screen.dart';
@@ -66,6 +67,7 @@ class _MatchTeamsScreenState extends State<MatchTeamsScreen>
   );
 
   final _oversFocus = FocusNode();
+  final _perBowlerFocus = FocusNode();
   bool _details = false;
   bool _creating = false;
 
@@ -91,6 +93,8 @@ class _MatchTeamsScreenState extends State<MatchTeamsScreen>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    // The toss comes next.
+    unawaited(CoinPicture.warm(context));
     _beat();
   }
 
@@ -101,6 +105,7 @@ class _MatchTeamsScreenState extends State<MatchTeamsScreen>
     _appear.dispose();
     _join.dispose();
     _oversFocus.dispose();
+    _perBowlerFocus.dispose();
     super.dispose();
   }
 
@@ -274,6 +279,11 @@ class _MatchTeamsScreenState extends State<MatchTeamsScreen>
       _oversFocus.requestFocus();
       return false;
     }
+    if (_draft.overs > mostUsualOvers && _draft.oversPerBowler < 1) {
+      flowWarn(context, 'Enter overs per bowler');
+      _perBowlerFocus.requestFocus();
+      return false;
+    }
     if (_draft.city.isEmpty) {
       flowWarn(context, 'Select city / town');
       return false;
@@ -345,8 +355,6 @@ class _MatchTeamsScreenState extends State<MatchTeamsScreen>
         tossDecision: TossDecision.bat,
         venue: venue,
         tournament: _draft.tournament?.name ?? 'Individual Matches',
-        overlaySlug: _draft.overlaySlug,
-        overlayName: _draft.overlayName,
         createdAt: startNow ? DateTime.now() : _draft.scheduledAt,
         oversPerBowler: _draft.oversPerBowler.clamp(1, overs),
         powerPlay: _draft.powerPlays.firstOrNull?.length ?? 0,
@@ -470,6 +478,7 @@ class _MatchTeamsScreenState extends State<MatchTeamsScreen>
                       child: MatchDetailsForm(
                         draft: _draft,
                         oversFocus: _oversFocus,
+                        perBowlerFocus: _perBowlerFocus,
                       ),
                     ),
                 ],

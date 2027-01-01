@@ -26,9 +26,14 @@ Future<ScorerChange?> showChangeScorer(
   BuildContext context, {
   required MatchController controller,
   required ApiClient client,
+  String scorer = '',
 }) => showFlowSheet<ScorerChange>(
   context,
-  builder: (_) => _ChangeScorerSheet(controller: controller, client: client),
+  builder: (_) => _ChangeScorerSheet(
+    controller: controller,
+    client: client,
+    scorer: scorer.trim().isEmpty ? 'yourself' : scorer.trim(),
+  ),
 );
 
 enum _Way {
@@ -42,10 +47,17 @@ enum _Way {
 }
 
 class _ChangeScorerSheet extends StatefulWidget {
-  const _ChangeScorerSheet({required this.controller, required this.client});
+  const _ChangeScorerSheet({
+    required this.controller,
+    required this.client,
+    required this.scorer,
+  });
 
   final MatchController controller;
   final ApiClient client;
+
+  /// Who scores now.
+  final String scorer;
 
   @override
   State<_ChangeScorerSheet> createState() => _ChangeScorerSheetState();
@@ -192,13 +204,17 @@ class _ChangeScorerSheetState extends State<_ChangeScorerSheet> {
             ? _wrong.isEmpty
                   ? const CircularProgressIndicator()
                   : TextButton(
+                      // The box is white in every look.
+                      style: TextButton.styleFrom(
+                        foregroundColor: const Color(0xFF15181C),
+                      ),
                       onPressed: () {
                         setState(() => _wrong = '');
                         unawaited(_newCode());
                       },
                       child: const Text('Try again'),
                     )
-            : QrCodeView(data: _link, size: 188),
+            : QrCodeView(data: _link, size: 188, logo: true),
       ),
       const SizedBox(height: 14),
       const FlowSmallPrint(
@@ -209,11 +225,28 @@ class _ChangeScorerSheetState extends State<_ChangeScorerSheet> {
     ],
   );
 
+  /// "To replace Asha with another scorer, …"
+  Widget _replace(String how) => Text.rich(
+    TextSpan(
+      text: 'To replace ',
+      children: [
+        TextSpan(
+          text: widget.scorer,
+          style: const TextStyle(fontWeight: FontWeight.w700),
+        ),
+        TextSpan(text: ' with another scorer, $how'),
+      ],
+    ),
+    textAlign: TextAlign.center,
+    style: const TextStyle(fontSize: 14, height: 1.4),
+  );
+
   Widget _people(
     List<({String id, String name})>? people,
     String empty,
-    String key,
-  ) => Column(
+    String key, {
+    String? note,
+  }) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       SizedBox(
@@ -228,6 +261,14 @@ class _ChangeScorerSheetState extends State<_ChangeScorerSheet> {
                     FlowPlayerRow(
                       id: person.id,
                       name: person.name,
+                      note: note,
+                      trailing: Icon(
+                        _chosen == person.id
+                            ? Icons.check_circle_rounded
+                            : Icons.check_circle_outline_rounded,
+                        size: 21,
+                        color: _chosen == person.id ? flowTeal : flowMuted,
+                      ),
                       selected: _chosen == person.id,
                       onTap: () => setState(() => _chosen = person.id),
                     ),
@@ -246,6 +287,16 @@ class _ChangeScorerSheetState extends State<_ChangeScorerSheet> {
 
   Widget _teams() => Column(
     children: [
+      const Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: Padding(
+          padding: EdgeInsets.only(left: 4, bottom: 10),
+          child: Text(
+            'Who will score from one of the teams?',
+            style: TextStyle(fontSize: 14),
+          ),
+        ),
+      ),
       Row(
         children: [
           for (final team in [_c.teamA, _c.teamB])
@@ -274,18 +325,21 @@ class _ChangeScorerSheetState extends State<_ChangeScorerSheet> {
         _players?.map((p) => (id: p.id, name: p.name)).toList(),
         'Nobody is in this team.',
         'playerId',
+        note: (_teamId == _c.teamA?.id ? _c.teamA : _c.teamB)?.name,
       ),
     ],
   );
 
   Widget _search() => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
+    crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      const Text(
-        'Mobile number or email of the new scorer',
-        style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+      _replace('enter the mobile number or email of the new scorer.'),
+      const SizedBox(height: 8),
+      const FlowSmallPrint(
+        '*A match can be scored by only one scorer at a time.',
+        align: TextAlign.center,
       ),
-      const SizedBox(height: 10),
+      const SizedBox(height: 14),
       Row(
         children: [
           Expanded(
@@ -296,7 +350,7 @@ class _ChangeScorerSheetState extends State<_ChangeScorerSheet> {
               onChanged: (_) => setState(() {}),
               decoration: const InputDecoration(
                 isDense: true,
-                hintText: 'Mobile or email',
+                hintText: 'Enter scorer mobile or email',
               ),
             ),
           ),
@@ -310,16 +364,14 @@ class _ChangeScorerSheetState extends State<_ChangeScorerSheet> {
           ),
         ],
       ),
-      const SizedBox(height: 12),
-      const FlowSmallPrint(
-        '*A match can be scored by only one scorer at a time.',
-      ),
     ],
   );
 
   Widget _officialsTab() => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
+      _replace('select one of the match officials.'),
+      const SizedBox(height: 12),
       _people(
         _officials
             ?.where((person) => person.role == MatchOfficialRole.scorer.code)
@@ -345,17 +397,24 @@ class _ChangeScorerSheetState extends State<_ChangeScorerSheet> {
         mainAxisSize: MainAxisSize.min,
         children: [
           const FlowSheetTitle('Change scorer'),
-          Wrap(
-            spacing: 14,
-            children: [
-              for (final way in _Way.values)
-                FlowRadio(
-                  key: Key('scorer-${way.name}'),
-                  label: way.label,
-                  selected: _way == way,
-                  onTap: () => _choose(way),
-                ),
-            ],
+          // All four in one line, a little smaller where there is less room.
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final way in _Way.values)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 5),
+                    child: FlowRadio(
+                      key: Key('scorer-${way.name}'),
+                      label: way.label,
+                      selected: _way == way,
+                      onTap: () => _choose(way),
+                    ),
+                  ),
+              ],
+            ),
           ),
           const SizedBox(height: 14),
           switch (_way) {

@@ -5,6 +5,11 @@ import '../data/match_details.dart';
 import '../domain/ball_input.dart';
 import 'flow_widgets.dart';
 import 'start_match_shared.dart';
+import 'theme.dart';
+
+/// More runs than this on one ball are a slip of the finger.
+const mostRunsOfABall = 20;
+const _tooMany = 'That is more than $mostRunsOfABall runs';
 
 /// "1 run", "3 runs".
 String runsInWords(int runs) => runs == 1 ? '1 run' : '$runs runs';
@@ -15,16 +20,20 @@ class RunsField extends StatelessWidget {
     super.key,
     required this.controller,
     this.onDone,
+    this.onChanged,
     this.autofocus = true,
+    this.width = 76,
   });
 
   final TextEditingController controller;
   final VoidCallback? onDone;
+  final ValueChanged<String>? onChanged;
   final bool autofocus;
+  final double width;
 
   @override
   Widget build(BuildContext context) => SizedBox(
-    width: 76,
+    width: width,
     child: TextField(
       controller: controller,
       autofocus: autofocus,
@@ -34,6 +43,7 @@ class RunsField extends StatelessWidget {
         FilteringTextInputFormatter.digitsOnly,
         LengthLimitingTextInputFormatter(2),
       ],
+      onChanged: onChanged,
       onSubmitted: onDone == null ? null : (_) => onDone!(),
       style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
       decoration: const InputDecoration(
@@ -156,18 +166,21 @@ class _WideOrNoBallSheetState extends State<_WideOrNoBallSheet> {
   int? _more;
   bool _boundary = true;
 
-  String get _short => widget.noBall ? 'NB' : 'WD';
+  /// After "+": any number of runs.
+  bool _typing = false;
+  final _typed = TextEditingController();
+  String? _source;
 
-  Future<void> _choose(int? runs) async {
-    final more =
-        runs ??
-        await askRuns(
-          context,
-          title: widget.noBall ? 'Runs on the no ball' : 'Runs on the wide',
-          note: 'Without the run for the ball itself.',
-          check: (runs) => runs > 20 ? 'That is more than 20 runs' : null,
-        );
-    if (more == null || !mounted) return;
+  String get _short => widget.noBall ? 'NB' : 'WD';
+  int get _runs => int.tryParse(_typed.text) ?? 0;
+
+  @override
+  void dispose() {
+    _typed.dispose();
+    super.dispose();
+  }
+
+  void _choose(int more) {
     if (widget.noBall && more > 0) {
       setState(() {
         _more = more;
@@ -181,16 +194,62 @@ class _WideOrNoBallSheetState extends State<_WideOrNoBallSheet> {
   void _done(int more, {String? via}) => Navigator.pop(
     context,
     widget.noBall
-        ? BallInput.noBall(more, _rules, boundary: _boundary, via: via)
+        ? BallInput.noBall(
+            more,
+            _rules,
+            boundary: _boundary,
+            via: via == _bat ? null : via,
+          )
         : BallInput.wide(more, _rules),
+  );
+
+  void _typedOk() {
+    if (_runs > mostRunsOfABall) return flowWarn(context, _tooMany);
+    if (widget.noBall && _runs > 0 && _source == null) {
+      return flowWarn(context, 'Select bye, leg bye or from bat option.');
+    }
+    _done(_runs, via: _source);
+  }
+
+  static const _bat = 'bat';
+
+  /// From where the runs of a no-ball came. [onChosen] gets the answer.
+  Widget _sources(ValueChanged<String> onChosen, {String? chosen}) => Column(
+    children: [
+      if ((_typing ? _runs : _more) case 4 || 6)
+        // As wide as its words, in the middle.
+        IntrinsicWidth(
+          child: FlowCheck(
+            label: 'Boundary',
+            value: _boundary,
+            onChanged: (on) => setState(() => _boundary = on),
+          ),
+        ),
+      Wrap(
+        alignment: WrapAlignment.center,
+        spacing: 20,
+        children: [
+          for (final (label, source) in const [
+            ('From Bat', _bat),
+            ('Bye', 'bye'),
+            ('Leg Bye', 'legBye'),
+          ])
+            FlowRadio(
+              label: label,
+              selected: chosen == source,
+              onTap: () => onChosen(source),
+            ),
+        ],
+      ),
+    ],
   );
 
   @override
   Widget build(BuildContext context) {
     final base = widget.noBall ? _rules.noBallRuns : _rules.wideRuns;
-    final more = _more;
     return SafeArea(
       top: false,
+      bottom: !_typing,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -206,72 +265,95 @@ class _WideOrNoBallSheetState extends State<_WideOrNoBallSheet> {
               },
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
-            child: GridView.count(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              crossAxisCount: 4,
-              mainAxisSpacing: 10,
-              crossAxisSpacing: 10,
-              childAspectRatio: 1.9,
-              children: [
-                for (var runs = 0; runs <= 6; runs++)
-                  _RunKey(
-                    '$_short + $runs',
-                    chosen: more == runs,
-                    onTap: () => _choose(runs),
-                  ),
-                _RunKey(
-                  more != null && more > 6 ? '$_short + $more' : '+',
-                  chosen: more != null && more > 6,
-                  onTap: () => _choose(null),
-                ),
-              ],
-            ),
-          ),
-          AnimatedSize(
-            duration: const Duration(milliseconds: 180),
-            curve: Curves.easeOut,
-            child: more == null
-                ? const SizedBox(width: double.infinity, height: 8)
-                : Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
-                    child: Column(
-                      children: [
-                        if (more == 4 || more == 6)
-                          FlowCheck(
-                            label: 'Boundary',
-                            value: _boundary,
-                            onChanged: (on) => setState(() => _boundary = on),
-                          ),
-                        Wrap(
-                          spacing: 22,
-                          children: [
-                            for (final (label, via) in const [
-                              ('From Bat', null),
-                              ('Bye', 'bye'),
-                              ('Leg Bye', 'legBye'),
-                            ])
-                              FlowRadio(
-                                label: label,
-                                selected: false,
-                                onTap: () => _done(more, via: via),
-                              ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-          ),
+          if (_typing) ..._anyRuns(base) else ..._keys(),
         ],
       ),
     );
   }
+
+  List<Widget> _keys() => [
+    Padding(
+      padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
+      child: GridView.count(
+        shrinkWrap: true,
+        physics: const NeverScrollableScrollPhysics(),
+        crossAxisCount: 4,
+        mainAxisSpacing: 10,
+        crossAxisSpacing: 10,
+        childAspectRatio: 2.05,
+        children: [
+          for (var runs = 0; runs <= 6; runs++)
+            _RunKey(
+              '$_short + $runs',
+              chosen: _more == runs,
+              onTap: () => _choose(runs),
+            ),
+          _RunKey('+', onTap: () => setState(() => _typing = true)),
+        ],
+      ),
+    ),
+    AnimatedSize(
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOut,
+      child: _more == null
+          ? const SizedBox(width: double.infinity, height: 8)
+          : Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+              child: _sources((source) => _done(_more!, via: source)),
+            ),
+    ),
+  ];
+
+  /// "NB + [3] = 4"
+  List<Widget> _anyRuns(int base) => [
+    Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Text(
+          '$_short  + ',
+          style: TextStyle(fontSize: 15, color: flowMuted),
+        ),
+        const SizedBox(width: 6),
+        RunsField(
+          key: const Key('runs'),
+          controller: _typed,
+          onDone: _typedOk,
+          onChanged: (_) => setState(() {
+            _boundary = _runs == 4 || _runs == 6;
+          }),
+        ),
+        const SizedBox(width: 10),
+        Text(
+          '=  ${_runs + base}',
+          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+        ),
+      ],
+    ),
+    AnimatedSize(
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOut,
+      child: widget.noBall && _runs > 0
+          ? Padding(
+              padding: const EdgeInsets.fromLTRB(20, 10, 20, 0),
+              child: _sources(
+                (source) => setState(() => _source = source),
+                chosen: _source,
+              ),
+            )
+          : const SizedBox(width: double.infinity),
+    ),
+    const SizedBox(height: 16),
+    FlowSplitBar(
+      quiet: 'Cancel',
+      onQuiet: () => Navigator.pop(context),
+      label: 'Ok',
+      onPressed: _typedOk,
+    ),
+  ];
 }
 
 class _RunKey extends StatelessWidget {
-  const _RunKey(this.label, {required this.onTap, this.chosen = false});
+  const _RunKey(this.label, {super.key, required this.onTap, this.chosen = false});
 
   final String label;
   final VoidCallback onTap;
@@ -283,9 +365,9 @@ class _RunKey extends StatelessWidget {
     style: OutlinedButton.styleFrom(
       minimumSize: Size.zero,
       padding: const EdgeInsets.symmetric(horizontal: 2),
-      foregroundColor: flowTeal,
-      backgroundColor: chosen ? flowTeal.withValues(alpha: 0.16) : null,
-      side: BorderSide(color: flowTeal, width: chosen ? 1.8 : 1),
+      foregroundColor: chosen ? AppColors.onNeon : flowTeal,
+      backgroundColor: chosen ? AppColors.neon : null,
+      side: BorderSide(color: chosen ? AppColors.neon : flowTeal),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
     ),
     child: FittedBox(
@@ -326,101 +408,101 @@ class _ByesSheet extends StatefulWidget {
 
 class _ByesSheetState extends State<_ByesSheet> {
   late String _keeper = widget.keeperName;
-  final _other = TextEditingController();
-  int _runs = 1;
-  String? _wrong;
+
+  /// After "+": any number of runs. One to four are scored at a tap.
+  bool _typing = false;
+  final _typed = TextEditingController(text: '5');
 
   @override
   void dispose() {
-    _other.dispose();
+    _typed.dispose();
     super.dispose();
   }
 
-  void _done() {
-    final typed = _other.text.trim();
-    final runs = typed.isEmpty ? _runs : int.parse(typed);
-    if (runs < 1 || runs > 20) {
-      return setState(() => _wrong = 'Enter runs from 1 to 20');
-    }
+  void _type() => setState(() {
+    _typing = true;
+    _typed.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: _typed.text.length,
+    );
+  });
+
+  void _typedOk() {
+    final runs = int.tryParse(_typed.text) ?? 0;
+    if (runs < 1) return flowWarn(context, 'Enter runs scored');
+    if (runs > mostRunsOfABall) return flowWarn(context, _tooMany);
     Navigator.pop(context, runs);
   }
 
   @override
-  Widget build(BuildContext context) => Column(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      FlowSheetTitle(widget.leg ? 'Leg bye runs' : 'Bye runs'),
-      Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        child: Row(
-          children: [
-            for (final runs in const [1, 2, 3, 4])
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.only(right: 9),
-                  child: SizedBox(
-                    height: 46,
-                    child: _RunKey(
-                      '$runs',
-                      chosen: _other.text.isEmpty && _runs == runs,
-                      onTap: () => setState(() {
-                        _runs = runs;
-                        _wrong = null;
-                        _other.clear();
-                        FocusScope.of(context).unfocus();
-                      }),
+  Widget build(BuildContext context) => SafeArea(
+    top: false,
+    bottom: !_typing,
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        FlowSheetTitle(widget.leg ? 'Leg bye runs' : 'Bye runs'),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Row(
+              children: [
+                for (final runs in const [1, 2, 3, 4])
+                  Padding(
+                    padding: const EdgeInsets.only(right: 10),
+                    child: SizedBox(
+                      width: 46,
+                      height: 42,
+                      child: _RunKey(
+                        '$runs',
+                        key: Key('byes-$runs'),
+                        onTap: () => Navigator.pop(context, runs),
+                      ),
                     ),
                   ),
-                ),
-              ),
-            Expanded(
-              child: SizedBox(
-                height: 46,
-                child: TextField(
-                  key: const Key('other-runs'),
-                  controller: _other,
-                  keyboardType: TextInputType.number,
-                  textAlign: TextAlign.center,
-                  inputFormatters: [
-                    FilteringTextInputFormatter.digitsOnly,
-                    LengthLimitingTextInputFormatter(2),
-                  ],
-                  onChanged: (_) => setState(() => _wrong = null),
-                  decoration: const InputDecoration(
-                    hintText: '5',
-                    isDense: true,
-                    contentPadding: EdgeInsets.symmetric(vertical: 12),
+                SizedBox(
+                  width: 46,
+                  height: 42,
+                  child: _RunKey(
+                    '+',
+                    key: const Key('byes-more'),
+                    chosen: _typing,
+                    onTap: _type,
                   ),
                 ),
-              ),
+                if (_typing) ...[
+                  const SizedBox(width: 10),
+                  RunsField(
+                    key: const Key('runs'),
+                    controller: _typed,
+                    width: 62,
+                    onDone: _typedOk,
+                  ),
+                ],
+              ],
             ),
-          ],
-        ),
-      ),
-      if (_wrong != null)
-        Padding(
-          padding: const EdgeInsets.only(top: 10),
-          child: Text(
-            _wrong!,
-            style: TextStyle(color: Theme.of(context).colorScheme.error),
           ),
         ),
-      if (!widget.leg && widget.onKeeper != null)
-        KeeperLine(
-          name: _keeper,
-          onChange: () async {
-            final name = await widget.onKeeper!();
-            if (name != null && mounted) setState(() => _keeper = name);
-          },
-        ),
-      const SizedBox(height: 16),
-      FlowSplitBar(
-        quiet: 'Cancel',
-        onQuiet: () => Navigator.pop(context),
-        label: 'Ok',
-        onPressed: _done,
-      ),
-    ],
+        if (!widget.leg && widget.onKeeper != null)
+          KeeperLine(
+            name: _keeper,
+            centered: true,
+            onChange: () async {
+              final name = await widget.onKeeper!();
+              if (name != null && mounted) setState(() => _keeper = name);
+            },
+          ),
+        const SizedBox(height: 18),
+        if (_typing)
+          FlowSplitBar(
+            quiet: 'Cancel',
+            onQuiet: () => Navigator.pop(context),
+            label: 'Ok',
+            onPressed: _typedOk,
+          ),
+      ],
+    ),
   );
 }
 
@@ -431,20 +513,30 @@ class KeeperLine extends StatelessWidget {
     required this.name,
     required this.onChange,
     this.role = 'Wicket keeper',
+    this.centered = false,
   });
 
   final String name;
   final VoidCallback onChange;
   final String role;
+  final bool centered;
 
   @override
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.fromLTRB(20, 12, 12, 0),
     child: Row(
+      mainAxisAlignment: centered
+          ? MainAxisAlignment.center
+          : MainAxisAlignment.start,
       children: [
-        Icon(Icons.sports_handball_rounded, size: 18, color: flowMuted),
+        Icon(
+          Icons.sports_handball_rounded,
+          size: centered ? 21 : 18,
+          color: centered ? flowText : flowMuted,
+        ),
         const SizedBox(width: 8),
-        Expanded(
+        Flexible(
+          fit: centered ? FlexFit.loose : FlexFit.tight,
           child: Text(
             name.isEmpty ? '$role not chosen' : name,
             maxLines: 1,

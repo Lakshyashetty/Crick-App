@@ -4,7 +4,8 @@ import 'package:flutter/services.dart';
 import '../data/match_details.dart';
 import '../data/models.dart';
 import '../domain/scoring_engine.dart';
-import 'cricket_art.dart';
+import 'bowler_part.dart';
+import 'flow_widgets.dart';
 import 'theme.dart';
 
 /// The keys under the score. What a key does is up to the page.
@@ -88,8 +89,14 @@ class ScoringPad extends StatelessWidget {
       );
     }
 
-    final line = SizedBox(width: 1, child: ColoredBox(color: look.hairline));
-    final across = SizedBox(height: 1, child: ColoredBox(color: look.hairline));
+    // As wide as the keys: a line without a width of its own is not drawn.
+    final ink = Color.lerp(look.card, look.text, look.isDark ? 0.17 : 0.13)!;
+    final line = SizedBox(width: 1, child: ColoredBox(color: ink));
+    final across = SizedBox(
+      height: 1,
+      width: double.infinity,
+      child: ColoredBox(color: ink),
+    );
     Widget keys(double height, List<Widget> children) => SizedBox(
       height: height,
       child: Row(
@@ -325,6 +332,7 @@ class ScoringHead extends StatelessWidget {
     required this.balls,
     required this.side,
     required this.onSide,
+    required this.askSide,
     required this.onBack,
     required this.onShare,
     required this.onSettings,
@@ -335,6 +343,7 @@ class ScoringHead extends StatelessWidget {
     required this.onBall,
     this.chips = const [],
     this.notice,
+    this.onLowBattery,
   });
 
   final InningsState state;
@@ -349,9 +358,10 @@ class ScoringHead extends StatelessWidget {
   final HeadPlayer bowler;
   final List<BallEvent> balls;
 
-  /// Null hides the three buttons: a ball of this over was bowled already.
+  /// From where the bowler comes, and [askSide] while nobody has said it.
   final BowlingSide? side;
   final ValueChanged<BowlingSide>? onSide;
+  final bool askSide;
   final VoidCallback onBack;
   final VoidCallback onShare;
   final VoidCallback onSettings;
@@ -367,6 +377,9 @@ class ScoringHead extends StatelessWidget {
   /// Balls that wait on this phone, a break.
   final Widget? notice;
 
+  /// Shows the red battery when it is not null.
+  final VoidCallback? onLowBattery;
+
   static const _soft = Color(0xB3FFFFFF);
   static const _line = Color(0x33FFFFFF);
 
@@ -375,7 +388,6 @@ class ScoringHead extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final text = MediaQuery.textScalerOf(context);
     return DecoratedBox(
       decoration: const BoxDecoration(
         color: Color(0xFF101214),
@@ -407,6 +419,17 @@ class ScoringHead extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 8),
+                if (onLowBattery != null)
+                  IconButton(
+                    tooltip: 'Low battery',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: onLowBattery,
+                    icon: const Icon(
+                      Icons.battery_2_bar_rounded,
+                      size: 24,
+                      color: Color(0xFFFF4D4D),
+                    ),
+                  ),
                 _round(Icons.ios_share_rounded, 'Share', onShare),
                 const SizedBox(width: 10),
                 _round(Icons.settings_outlined, 'Settings', onSettings),
@@ -461,13 +484,17 @@ class ScoringHead extends StatelessWidget {
                         Text(
                           line,
                           textAlign: TextAlign.center,
+                          maxLines: box.maxHeight < 110 ? 1 : null,
+                          overflow: box.maxHeight < 110
+                              ? TextOverflow.ellipsis
+                              : null,
                           style: const TextStyle(
                             fontSize: 13,
                             height: 1.35,
                             color: Colors.white,
                           ),
                         ),
-                        if (chips.isNotEmpty)
+                        if (chips.isNotEmpty && box.maxHeight >= 110)
                           Padding(
                             padding: const EdgeInsets.only(top: 9),
                             child: Wrap(
@@ -531,52 +558,16 @@ class ScoringHead extends StatelessWidget {
               ],
             ),
           ),
-          Container(
-            color: const Color(0xCC26292C),
-            padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
-            child: Column(
-              children: [
-                InkWell(
-                  onTap: onBowler,
-                  child: Row(
-                    children: [
-                      const Icon(
-                        Icons.sports_baseball_rounded,
-                        size: 17,
-                        color: _soft,
-                      ),
-                      const SizedBox(width: 8),
-                      Flexible(
-                        child: Text(
-                          bowler.name.isEmpty ? 'Choose bowler' : bowler.name,
-                          key: const Key('bowler'),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 14.5,
-                            fontWeight: FontWeight.w700,
-                            color: Colors.white,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      StumpsIcon(side: side, color: _neon),
-                      const Spacer(),
-                      const SizedBox(width: 8),
-                      Text(
-                        bowler.figures,
-                        style: const TextStyle(fontSize: 13, color: Colors.white),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 8),
-                SizedBox(
-                  height: onSide == null ? 40 : 46 + text.scale(18),
-                  child: onSide == null ? _over() : _sides(),
-                ),
-              ],
-            ),
+          BowlerPart(
+            bowlerId: bowler.id,
+            name: bowler.name,
+            figures: bowler.figures,
+            side: side,
+            onSide: onSide,
+            ask: askSide,
+            balls: balls.length,
+            over: _over(),
+            onBowler: onBowler,
           ),
         ],
       ),
@@ -612,11 +603,16 @@ class ScoringHead extends StatelessWidget {
           children: [
             Opacity(
               opacity: onStrike ? 1 : 0.55,
-              child: CricketPicture(
-                CricketArt.bat,
-                size: 20,
-                ink: ink,
-                accent: ink,
+              child: Container(
+                width: 22,
+                height: 22,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(shape: BoxShape.circle, color: ink),
+                child: const FlowMatchIcon(
+                  'toss_bat',
+                  size: 15,
+                  color: Color(0xFF14181C),
+                ),
               ),
             ),
             const SizedBox(width: 7),
@@ -669,6 +665,7 @@ class ScoringHead extends StatelessWidget {
 
   Widget _over() => ListView.separated(
     scrollDirection: Axis.horizontal,
+    padding: const EdgeInsets.symmetric(horizontal: 16),
     reverse: balls.length > 6,
     itemCount: balls.length,
     separatorBuilder: (_, _) => const SizedBox(width: 8),
@@ -677,105 +674,4 @@ class ScoringHead extends StatelessWidget {
       return Center(child: BallDot(ball, onTap: () => onBall(ball)));
     },
   );
-
-  Widget _sides() => Row(
-    children: [
-      for (final option in BowlingSide.values)
-        Expanded(
-          child: InkWell(
-            key: Key('side-${option.name}'),
-            onTap: () => onSide!(option),
-            child: Column(
-              children: [
-                Container(
-                  width: 42,
-                  height: 42,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                      color: side == option ? _neon : const Color(0x80FFFFFF),
-                      width: side == option ? 1.8 : 1,
-                    ),
-                  ),
-                  child: StumpsIcon(
-                    side: option,
-                    color: side == option ? _neon : Colors.white,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Flexible(
-                  child: FittedBox(
-                    child: Text(
-                      option.label,
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: side == option ? _neon : Colors.white,
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-    ],
-  );
-}
-
-/// Three stumps; the ones on the bowler's side are filled.
-class StumpsIcon extends StatelessWidget {
-  const StumpsIcon({super.key, required this.color, this.side});
-
-  final Color color;
-  final BowlingSide? side;
-
-  @override
-  Widget build(BuildContext context) => CustomPaint(
-    size: const Size(17, 20),
-    painter: _StumpsPainter(color, side),
-  );
-}
-
-class _StumpsPainter extends CustomPainter {
-  const _StumpsPainter(this.color, this.side);
-
-  final Color color;
-  final BowlingSide? side;
-
-  @override
-  bool shouldRepaint(_StumpsPainter old) =>
-      old.color != color || old.side != side;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final w = size.width;
-    final h = size.height;
-    for (var i = 0; i < 3; i++) {
-      final filled = switch (side) {
-        null || BowlingSide.between => true,
-        BowlingSide.over => i < 2,
-        BowlingSide.round => i > 0,
-      };
-      final rect = RRect.fromRectAndRadius(
-        Rect.fromLTWH(w * (0.08 + 0.32 * i), h * 0.16, w * 0.2, h * 0.82),
-        Radius.circular(w * 0.08),
-      );
-      canvas.drawRRect(
-        rect,
-        Paint()
-          ..color = color
-          ..style = filled ? PaintingStyle.fill : PaintingStyle.stroke
-          ..strokeWidth = 1,
-      );
-    }
-    canvas.drawLine(
-      Offset(w * 0.1, h * 0.06),
-      Offset(w * 0.9, h * 0.06),
-      Paint()
-        ..color = color
-        ..strokeWidth = 1.6
-        ..strokeCap = StrokeCap.round,
-    );
-  }
 }

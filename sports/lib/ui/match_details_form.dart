@@ -2,10 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
-import '../data/api_client.dart';
 import '../data/match_details.dart';
 import '../data/models.dart';
-import '../state/app_state.dart';
 import 'ball_icon.dart';
 import 'city_picker_screen.dart';
 import 'flow_widgets.dart';
@@ -37,10 +35,16 @@ Future<DateTime?> pickMatchTime(BuildContext context, DateTime before) async {
 
 /// Overs, place, time, ball, pitch and officials of the match in [draft].
 class MatchDetailsForm extends StatefulWidget {
-  const MatchDetailsForm({super.key, required this.draft, this.oversFocus});
+  const MatchDetailsForm({
+    super.key,
+    required this.draft,
+    this.oversFocus,
+    this.perBowlerFocus,
+  });
 
   final StartMatchDraft draft;
   final FocusNode? oversFocus;
+  final FocusNode? perBowlerFocus;
 
   @override
   State<MatchDetailsForm> createState() => _MatchDetailsFormState();
@@ -60,21 +64,10 @@ class _MatchDetailsFormState extends State<MatchDetailsForm> {
   /// Somebody chose the powerplay by hand: it stays while it fits.
   late bool _ownPlays = _draft.powerPlays.isNotEmpty;
 
-  bool _started = false;
-  bool _isPro = false;
-  bool _overlaysLoading = false;
-  List<RemoteOverlayPackage> _overlays = const [];
+  /// Somebody typed the overs of a bowler.
+  bool _ownPerBowler = false;
 
   static String _number(int value) => value < 1 ? '' : '$value';
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (_started) return;
-    _started = true;
-    _isPro = AppScope.of(context).isPro;
-    if (_isPro) unawaited(_loadOverlays());
-  }
 
   @override
   void dispose() {
@@ -83,34 +76,20 @@ class _MatchDetailsFormState extends State<MatchDetailsForm> {
     super.dispose();
   }
 
-  Future<void> _loadOverlays() async {
-    if (_draft.overlaySlug.isEmpty) _builtIn();
-    _overlaysLoading = true;
-    final overlays = [
-      for (final overlay in await ApiClient().overlayPackages())
-        if (overlay.graphics.isNotEmpty) overlay,
-    ];
-    if (!mounted) return;
-    setState(() {
-      _overlays = overlays;
-      _overlaysLoading = false;
-      if (overlays.every((overlay) => overlay.slug != _draft.overlaySlug)) {
-        _builtIn();
-      }
-    });
-  }
-
-  void _builtIn() => _draft
-    ..overlaySlug = 'builtin'
-    ..overlayName = 'ActiScore built-in';
-
-  /// The overs decide how many one bowler may bowl, and the powerplay.
+  /// The overs decide how many one bowler may bowl, and the powerplay. In a
+  /// long match the scorer says how many a bowler may bowl.
   void _oversTyped(String text) {
     final overs = int.tryParse(text) ?? 0;
     setState(() {
       _draft.overs = overs;
-      _draft.oversPerBowler = oversPerBowlerFor(overs);
-      _perBowler.text = _number(_draft.oversPerBowler);
+      if (overs <= mostUsualOvers) {
+        _ownPerBowler = false;
+        _draft.oversPerBowler = oversPerBowlerFor(overs);
+      } else if (!_ownPerBowler || _draft.oversPerBowler > overs) {
+        _ownPerBowler = false;
+        _draft.oversPerBowler = 0;
+      }
+      if (!_ownPerBowler) _perBowler.text = _number(_draft.oversPerBowler);
       final plays = _draft.powerPlays;
       if (!_ownPlays || plays.any((play) => play.any((over) => over > overs))) {
         _ownPlays = false;
@@ -122,9 +101,10 @@ class _MatchDetailsFormState extends State<MatchDetailsForm> {
   void _perBowlerTyped(String text) {
     final typed = int.tryParse(text) ?? 0;
     final most = _draft.overs;
+    _ownPerBowler = typed > 0;
     setState(
       () => _draft.oversPerBowler = typed < 1
-          ? oversPerBowlerFor(most)
+          ? (most > mostUsualOvers ? 0 : oversPerBowlerFor(most))
           : typed > most
           ? most
           : typed,
@@ -281,7 +261,6 @@ class _MatchDetailsFormState extends State<MatchDetailsForm> {
           ),
         _section('Pitch type', _pitches()),
         _section('Match officials', _officialIcons()),
-        if (_isPro) _overlayPart(),
       ],
     ),
   );
@@ -387,15 +366,18 @@ class _MatchDetailsFormState extends State<MatchDetailsForm> {
       label: 'No. of overs*',
       controller: _overs,
       focusNode: widget.oversFocus,
-      maxDigits: 2,
+      maxDigits: 3,
       onChanged: _oversTyped,
     );
     final perBowler = FlowUnderlineField(
       key: const Key('overs-per-bowler'),
-      label: 'Overs per bowler',
+      label: _draft.overs > mostUsualOvers
+          ? 'Overs per bowler*'
+          : 'Overs per bowler',
       controller: _perBowler,
+      focusNode: widget.perBowlerFocus,
       enabled: _draft.overs > 0,
-      maxDigits: 2,
+      maxDigits: 3,
       onChanged: _perBowlerTyped,
     );
     final text = MediaQuery.textScalerOf(context).scale(1);
@@ -538,52 +520,4 @@ class _MatchDetailsFormState extends State<MatchDetailsForm> {
       ),
     );
   }
-
-  Widget _overlayPart() => _section(
-    'Overlay theme',
-    Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _chips([
-          FlowChoiceChip(
-            label: 'ActiScore built-in',
-            selected: _draft.overlaySlug == 'builtin',
-            onTap: () => setState(_builtIn),
-          ),
-          for (final overlay in _overlays)
-            FlowChoiceChip(
-              label: overlay.name,
-              selected: _draft.overlaySlug == overlay.slug,
-              onTap: () => setState(
-                () => _draft
-                  ..overlaySlug = overlay.slug
-                  ..overlayName = overlay.name,
-              ),
-            ),
-        ]),
-        const SizedBox(height: 9),
-        FlowSmallPrint(
-          _overlaysLoading
-              ? 'Loading overlay themes…'
-              : '*The OBS operator gets the link of the chosen theme only.',
-        ),
-      ],
-    ),
-    trailing: Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-      decoration: BoxDecoration(
-        color: AppColors.neonSoft,
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Text(
-        'PRO',
-        style: TextStyle(
-          fontSize: 9,
-          fontWeight: FontWeight.w900,
-          letterSpacing: 0.6,
-          color: flowTeal,
-        ),
-      ),
-    ),
-  );
 }

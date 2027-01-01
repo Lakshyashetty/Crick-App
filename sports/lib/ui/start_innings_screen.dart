@@ -111,11 +111,11 @@ class _StartInningsScreenState extends State<StartInningsScreen> {
         width: 30,
         height: 30,
         padding: const EdgeInsets.all(3.5),
-        decoration: const BoxDecoration(
+        decoration: BoxDecoration(
           shape: BoxShape.circle,
           color: FlowDrawing.paper,
         ),
-        child: FlowMatchIcon(art, size: 23),
+        child: FlowDrawing.ink(art, 23),
       ),
       const SizedBox(width: 9),
       Expanded(child: FlowSectionTitle(text)),

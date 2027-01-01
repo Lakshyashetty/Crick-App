@@ -378,6 +378,7 @@ class HighlightApi {
     }),
   );
 
-  Future<void> remove(String id) =>
-      ApiClient().v1('DELETE', '/highlights/${Uri.encodeComponent(id)}');
+  Future<void> remove(String id) async {
+    await ApiClient().v1('DELETE', '/highlights/${Uri.encodeComponent(id)}');
+  }
 }

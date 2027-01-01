@@ -1,13 +1,16 @@
 import 'package:actiscore/data/match_api.dart';
 import 'package:actiscore/data/match_details.dart';
 import 'package:actiscore/data/scoring_lock.dart';
+import 'package:actiscore/ui/bowler_part.dart';
 import 'package:actiscore/ui/match_status_sheet.dart';
 import 'package:actiscore/ui/out_sheet.dart';
 import 'package:actiscore/ui/scorecard_screen.dart';
 import 'package:actiscore/ui/scoring_drawer.dart';
 import 'package:actiscore/ui/scoring_pad.dart';
 import 'package:actiscore/ui/scoring_screen.dart';
+import 'package:actiscore/ui/toss_coin.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -145,6 +148,161 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  testWidgets('the coin has no pattern', (t) async {
+    final sides = <CoinSide>[];
+    await t.pumpWidget(
+      MaterialApp(
+        home: MediaQuery(
+          data: const MediaQueryData(disableAnimations: true),
+          child: Center(child: TossCoin(onFlip: () {}, onLanded: sides.add)),
+        ),
+      ),
+    );
+    for (var i = 0; i < 600; i++) {
+      await t.tap(find.byKey(const Key('toss-coin')));
+      await t.pump();
+    }
+    expect(sides, hasLength(600));
+    final heads = sides.where((side) => side == CoinSide.heads).length;
+    var changes = 0;
+    for (var i = 1; i < sides.length; i++) {
+      if (sides[i] != sides[i - 1]) changes++;
+    }
+    // Half of them, with so much room that luck alone never fails the test.
+    expect(heads, inInclusiveRange(220, 380));
+    expect(changes, inInclusiveRange(220, 380));
+  });
+
+  testWidgets('over, between and round the wicket slide in and out', (t) async {
+    final server = await start(t);
+    final over = find.byKey(const Key('side-over'));
+    final page = t.getSize(find.byType(ScoringHead)).width;
+    expect(over, findsNothing, reason: 'the over has begun');
+    await t.tap(find.byKey(const Key('sides')));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 60));
+    final far = t.getTopLeft(over).dx;
+    expect(far, greaterThan(40), reason: 'comes from the right');
+    await settle(t);
+    expect(t.getTopLeft(over).dx, 0);
+    for (final side in BowlingSide.values) {
+      expect(find.text(side.label), findsOneWidget);
+    }
+
+    // The choice is seen for a moment, then it goes to the left.
+    await t.tap(over);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 300));
+    expect(t.getTopLeft(over).dx, 0);
+    await t.pump(const Duration(milliseconds: 250));
+    expect(t.getTopLeft(over).dx, inExclusiveRange(-page, 0));
+    await settle(t);
+    expect(over, findsNothing);
+    expect(
+      t.widget<StumpsIcon>(find.byType(StumpsIcon)).side,
+      BowlingSide.over,
+    );
+    await press(t, PadKey.one);
+    expect((savedBalls(server).last['details'] as Map)['side'], 'over');
+
+    // Open when the next ball is scored: it makes room for the balls.
+    await t.tap(find.byKey(const Key('sides')));
+    await settle(t);
+    expect(over, findsOneWidget);
+    await press(t, PadKey.dot);
+    expect(over, findsNothing);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('the lines between the keys go all the way', (t) async {
+    await start(t);
+    final pad = t.getRect(find.byType(ScoringPad));
+    final lines = [
+      for (final line in find
+          .descendant(
+            of: find.byType(ScoringPad),
+            matching: find.byWidgetPredicate(
+              (w) => w is SizedBox && w.height == 1 && w.child is ColoredBox,
+            ),
+          )
+          .evaluate())
+        (line.renderObject! as RenderBox).size.width,
+    ]..sort();
+    expect(lines, hasLength(4));
+    expect(lines.last, pad.width);
+    expect(lines[2], closeTo(pad.width * 3 / 4, 2));
+    expect(lines.first, closeTo(pad.width / 4, 2));
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a low battery: said once, then only the red sign', (t) async {
+    const channel = MethodChannel('actiscore/battery');
+    final messenger = t.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => 9);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await start(t);
+    expect(find.text('Phone battery is low'), findsOneWidget);
+    await tapText(t, 'Not now');
+    expect(find.text('Phone battery is low'), findsNothing);
+    expect(find.byTooltip('Low battery'), findsOneWidget);
+    await t.tap(find.byTooltip('Low battery'));
+    await settle(t);
+    await tapText(t, 'Change scorer');
+    expect(find.textContaining('QR'), findsWidgets);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('scorer notes, more overs, and a penalty ends the innings', (t) async {
+    final server = await start(t);
+    await option(t, ScoringOption.notes);
+    await tapKey(t, 'note-New ball change');
+    expect(find.byKey(const Key('note')), findsNothing);
+    await tapText(t, 'Ok');
+    await option(t, ScoringOption.notes);
+    await tapKey(t, 'note-Other notes');
+    await t.enterText(find.byKey(const Key('note')), 'Floodlights on');
+    await settle(t);
+    await tapText(t, 'Ok');
+    expect(
+      [for (final note in details(server)['notes'] as List) (note as Map)['text']],
+      ['New ball change', 'Floodlights on'],
+    );
+
+    await option(t, ScoringOption.changeOvers);
+    await t.enterText(find.byKey(const Key('match-overs')), '0');
+    await tapText(t, 'Ok');
+    expect(find.text('Enter overs from 1 to 999'), findsOneWidget);
+    await t.enterText(find.byKey(const Key('match-overs')), '120');
+    await tapText(t, 'Ok');
+    expect((server.saves.last['match'] as Map)['overs'], 120);
+    expect(score(t), endsWith('/120)'));
+
+    await option(t, ScoringOption.endInnings);
+    expect(find.text('End innings'), findsOneWidget);
+    for (final card in ['All out', 'Declare innings', 'Penalty']) {
+      expect(find.text(card), findsOneWidget);
+    }
+    await tapKey(t, 'end-Penalty');
+    await tapText(t, 'Ok');
+    expect((details(server)['ended'] as Map)['1'], 'Penalty');
+    expect(find.text('Batting - Lions'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('skip while the shot still runs answers once', (t) async {
+    final server = await start(t, balls: [scoredBall(1, 1)]);
+    await press(t, PadKey.four);
+    final wheel = find.byKey(const Key('wagon-wheel'));
+    await t.tapAt(t.getCenter(wheel) + const Offset(60, 20));
+    await t.pump(const Duration(milliseconds: 80));
+    await t.tap(find.text('Skip'));
+    await settle(t);
+    expect(wheel, findsNothing);
+    expect(find.byType(ScoringScreen), findsOneWidget);
+    expect(savedBalls(server), hasLength(2));
+    expect(savedBalls(server).last['runsBat'], 4);
+  });
+
   testWidgets('leaving the toss asks first', (t) async {
     final server = ScoringServer()
       ..started = false
@@ -196,13 +354,43 @@ void main() {
     expect((last()['details'] as Map)['via'], 'bye');
     expect(score(t), '14/0 (0.3/5)');
 
+    // One to four are scored at a tap, "+" takes any number.
     await press(t, PadKey.legBye);
-    await tapText(t, '2');
-    await tapText(t, 'Ok');
+    expect(find.text('Ok'), findsNothing);
+    await tapKey(t, 'byes-2');
     expect([last()['extraType'], last()['extraRuns']], ['legBye', 2]);
     await press(t, PadKey.bye);
+    await tapKey(t, 'byes-more');
+    await t.enterText(find.byKey(const Key('runs')), '21');
+    await tapText(t, 'Ok');
+    expect(find.text('That is more than 20 runs'), findsOneWidget);
+    await t.enterText(find.byKey(const Key('runs')), '1');
     await tapText(t, 'Ok');
     expect([last()['extraType'], last()['extraRuns']], ['bye', 1]);
+    expect(score(t), '17/0 (0.5/5)');
+
+    // "+" of a wide and a no ball: the sum, and where the runs came from.
+    await press(t, PadKey.wide);
+    await tapText(t, '+');
+    await t.enterText(find.byKey(const Key('runs')), '7');
+    await settle(t);
+    expect(find.text('=  8'), findsOneWidget);
+    await tapText(t, 'Ok');
+    expect([last()['extraType'], last()['extraRuns']], ['wide', 8]);
+    await undo(t);
+    await press(t, PadKey.noBall);
+    await tapText(t, '+');
+    await t.enterText(find.byKey(const Key('runs')), '3');
+    await tapText(t, 'Ok');
+    expect(
+      find.text('Select bye, leg bye or from bat option.'),
+      findsOneWidget,
+    );
+    await tapText(t, 'From Bat');
+    await tapText(t, 'Ok');
+    expect([last()['extraType'], last()['runsBat']], ['noBall', 3]);
+    expect((last()['details'] as Map?)?['via'], isNull);
+    await undo(t);
     expect(score(t), '17/0 (0.5/5)');
 
     // A closed question records nothing.

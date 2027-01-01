@@ -190,21 +190,26 @@ function byRuns(match, first, second) {
   return { winner: first.team, tie: false };
 }
 
-/** Winner of a scored match; null for a tie or when one side never batted. */
-export function matchWinner(match, innings = [], eventsByInnings = {}) {
+/** Winner from the two sides in batting order, each { team, target, runs }. */
+export function winnerOf(match, [first, second]) {
   // The scorer ended the match and said who won.
   const said = match?.details?.result;
   if (said?.kind === 'draw') return null;
   if (said?.winnerId) return String(said.winnerId);
-  const [first, second] = [...innings]
+  if (!first || !second) return null;
+  return byRuns(match, first, second).winner;
+}
+
+/** Winner of a scored match; null for a tie or when one side never batted. */
+export function matchWinner(match, innings = [], eventsByInnings = {}) {
+  const sides = [...innings]
     .sort((a, b) => Number(a.number) - Number(b.number))
     .map((inn) => ({
       team: inn.batting_team_id,
       target: inn.target ?? null,
       runs: Number(computeInnings(eventsByInnings[inn.id] || [], oversOfInnings(match, inn.number), inn.target).runs || 0),
     }));
-  if (!first || !second) return null;
-  return byRuns(match, first, second).winner;
+  return winnerOf(match, sides);
 }
 
 /** Find a same-time team or venue clash against existing fixtures. */

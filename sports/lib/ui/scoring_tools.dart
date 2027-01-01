@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../data/match_details.dart';
 import '../state/match_controller.dart';
 import 'extras_sheets.dart';
+import 'flow_cards.dart';
 import 'flow_widgets.dart';
 import 'player_picker_screen.dart';
 import 'start_match_shared.dart';
@@ -22,26 +23,43 @@ Future<void> changeMatchOvers(BuildContext context, MatchController c) async {
   final now = c.match!.overs;
   final chase = c.currentInnings?.number != 1;
   final least = _begun(c).clamp(1, now);
-  final most = now > 100 ? now : 100;
   var overs = now;
+  String? wrong;
   final ok = await showFlowForm<bool>(
     context,
     builder: (context) => StatefulBuilder(
       builder: (context, setState) => FlowForm(
         title: 'Change match overs',
-        onOk: () => Navigator.pop(context, true),
+        onOk: () {
+          if (chase || (overs >= least && overs <= mostMatchOvers)) {
+            Navigator.pop(context, true);
+          } else {
+            setState(
+              () => wrong = 'Enter overs from $least to $mostMatchOvers',
+            );
+          }
+        },
         children: [
-          DropdownButtonFormField<int>(
+          TextFormField(
             key: const Key('match-overs'),
-            initialValue: overs,
-            menuMaxHeight: 340,
-            decoration: const InputDecoration(labelText: 'Overs'),
-            items: [
-              for (var i = least; i <= most; i++)
-                DropdownMenuItem(value: i, child: Text('$i')),
+            initialValue: '$now',
+            enabled: !chase,
+            keyboardType: TextInputType.number,
+            inputFormatters: [
+              FilteringTextInputFormatter.digitsOnly,
+              LengthLimitingTextInputFormatter(3),
             ],
-            onChanged: chase ? null : (value) => overs = value ?? overs,
+            decoration: const InputDecoration(labelText: 'Overs'),
+            onChanged: (text) => setState(() {
+              overs = int.tryParse(text) ?? 0;
+              wrong = null;
+            }),
           ),
+          if (wrong != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: _Wrong(wrong!),
+            ),
           const SizedBox(height: 10),
           const FlowSmallPrint(
             '*You cannot change match overs in second innings.',
@@ -198,7 +216,7 @@ Future<String?> askEndInnings(BuildContext context, MatchController c) {
     context,
     builder: (context) => StatefulBuilder(
       builder: (context, setState) => FlowForm(
-        title: 'End / declare innings',
+        title: 'End innings',
         onOk: why == null ? null : () => Navigator.pop(context, why),
         children: [
           Text(
@@ -206,26 +224,23 @@ Future<String?> askEndInnings(BuildContext context, MatchController c) {
             style: TextStyle(fontSize: 13.5, color: flowMuted),
           ),
           const SizedBox(height: 14),
-          Wrap(
-            spacing: 10,
-            runSpacing: 10,
-            children: [
-              for (final (words, label, icon) in const [
-                ('All out', 'All out', Icons.group_off_outlined),
-                ('Declared', 'Declare innings', Icons.back_hand_outlined),
-                ('Rain', 'Rain', Icons.thunderstorm_outlined),
-                ('Ended', 'Other', Icons.more_horiz_rounded),
-              ])
-                FlowIconCard(
-                  key: Key('end-$words'),
-                  label: label,
-                  icon: icon,
-                  selected: why == words,
-                  onTap: () => setState(() => why = words),
-                ),
+          FlowDiscCards(
+            keyPrefix: 'end-',
+            cards: const [
+              (value: 'All out', label: 'All out', art: FlowArt.allOut),
+              (
+                value: 'Declared',
+                label: 'Declare innings',
+                art: FlowArt.declare,
+              ),
+              (value: 'Penalty', label: 'Penalty', art: FlowArt.penalty),
+              (value: 'Rain', label: 'Rain', art: FlowArt.rain),
+              (value: 'Ended', label: 'Other', art: FlowArt.other),
             ],
+            chosen: why,
+            onChosen: (words) => setState(() => why = words),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 10),
           FlowSmallPrint(
             chase
                 ? 'This ends the match: ${c.buildResultText()}.'
@@ -360,6 +375,8 @@ class _NoteForm extends StatefulWidget {
 }
 
 class _NoteFormState extends State<_NoteForm> {
+  static const _other = 'Other notes';
+
   final _words = TextEditingController();
   String? _card;
 
@@ -370,10 +387,8 @@ class _NoteFormState extends State<_NoteForm> {
   }
 
   String get _text {
-    final typed = _words.text.trim();
-    final card = _card;
-    if (card == null) return typed;
-    return typed.isEmpty ? card : '$card: $typed';
+    if (_card != _other) return _card ?? '';
+    return _words.text.trim();
   }
 
   @override
@@ -381,39 +396,47 @@ class _NoteFormState extends State<_NoteForm> {
     title: 'Scorer Notes',
     onOk: _text.isEmpty ? null : () => Navigator.pop(context, _text),
     children: [
-      Wrap(
-        spacing: 10,
-        runSpacing: 10,
-        children: [
-          for (final (label, icon) in const [
-            ('New ball change', Icons.sports_baseball_rounded),
-            ('Old ball change', Icons.sports_baseball_outlined),
-            ('Last hour', Icons.hourglass_bottom_rounded),
-          ])
-            FlowIconCard(
-              label: label,
-              icon: icon,
-              width: 92,
-              selected: _card == label,
-              onTap: () =>
-                  setState(() => _card = _card == label ? null : label),
-            ),
+      FlowDiscCards(
+        keyPrefix: 'note-',
+        cards: const [
+          (
+            value: 'New ball change',
+            label: 'New ball change',
+            art: FlowArt.newBall,
+          ),
+          (
+            value: 'Old ball change',
+            label: 'Old ball change',
+            art: FlowArt.oldBall,
+          ),
+          (
+            value: 'Last hour start',
+            label: 'Last hour start',
+            art: FlowArt.hour,
+          ),
+          (value: _other, label: _other, art: FlowArt.note),
         ],
+        chosen: _card,
+        onChosen: (card) => setState(() => _card = card),
       ),
-      const SizedBox(height: 14),
-      TextField(
-        key: const Key('note'),
-        controller: _words,
-        maxLength: 120,
-        minLines: 1,
-        maxLines: 3,
-        textCapitalization: TextCapitalization.sentences,
-        onChanged: (_) => setState(() {}),
-        decoration: const InputDecoration(
-          hintText: 'Write a note',
-          counterText: '',
+      if (_card == _other)
+        Padding(
+          padding: const EdgeInsets.only(top: 10),
+          child: TextField(
+            key: const Key('note'),
+            controller: _words,
+            autofocus: true,
+            maxLength: 120,
+            minLines: 1,
+            maxLines: 3,
+            textCapitalization: TextCapitalization.sentences,
+            onChanged: (_) => setState(() {}),
+            decoration: const InputDecoration(
+              hintText: 'Write a note',
+              counterText: '',
+            ),
+          ),
         ),
-      ),
       for (final note in widget.notes.reversed.take(4))
         Padding(
           padding: const EdgeInsets.only(top: 10),

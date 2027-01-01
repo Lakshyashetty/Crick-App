@@ -2,10 +2,12 @@ package com.actiscore.acticos
 
 import android.Manifest
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.SoundPool
 import android.net.Uri
+import android.os.BatteryManager
 import android.provider.ContactsContract.CommonDataKinds.Phone
 import android.provider.Settings
 import android.view.WindowManager
@@ -53,6 +55,10 @@ class MainActivity : FlutterActivity() {
                 }
                 result.success(null)
             }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "actiscore/battery")
+            .setMethodCallHandler { call, result ->
+                if (call.method == "left") result.success(batteryLeft()) else result.notImplemented()
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "actiscore/sound")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -68,6 +74,16 @@ class MainActivity : FlutterActivity() {
                 }
                 result.success(null)
             }
+    }
+
+    /** Percent of the battery, or -1 while it charges or when nobody knows. */
+    private fun batteryLeft(): Int {
+        // The last news of the battery; nobody has to listen for it.
+        val news = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return -1
+        if (news.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0) return -1
+        val level = news.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val full = news.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+        return if (level < 0 || full <= 0) -1 else level * 100 / full
     }
 
     private fun loadSounds() {

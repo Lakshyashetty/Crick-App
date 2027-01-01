@@ -398,6 +398,13 @@ class BallDetails {
       );
 }
 
+/// The longest innings that can be scored.
+const mostMatchOvers = 999;
+
+/// Up to here the overs of a bowler follow from the overs of the match; for a
+/// longer one the scorer types them.
+const mostUsualOvers = 50;
+
 /// The most overs one bowler may bowl: a fifth of the innings, and at least
 /// two once an innings is five overs or longer.
 int oversPerBowlerFor(int overs) =>

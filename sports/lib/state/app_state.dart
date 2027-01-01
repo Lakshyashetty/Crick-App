@@ -60,11 +60,9 @@ class AppState extends ChangeNotifier {
   final V1Api? _v1Api;
   final SessionStore _sessionStore;
 
-  bool _pro = false;
   String _userName = 'You';
   String _phone = '';
   String _avatarUrl = '';
-  DateTime? _proUntil;
   AuthSession? _session;
   String _v1AccessToken = '';
   String _v1RefreshToken = '';
@@ -72,7 +70,6 @@ class AppState extends ChangeNotifier {
   bool _guest = false;
   String? _pendingRoute;
 
-  bool get isPro => _pro;
   String get userName => _userName;
   String get userId => _session?.id ?? '';
 
@@ -91,7 +88,6 @@ class AppState extends ChangeNotifier {
 
   /// The profile picture; empty without one.
   String get avatarUrl => _v1User?.avatarUrl ?? _avatarUrl;
-  DateTime? get proUntil => _proUntil;
   AuthSession? get session => _session;
   bool get isLoggedIn => _session != null;
   bool get isObsOperator => _session?.role == AuthRole.obsOperator;
@@ -107,17 +103,8 @@ class AppState extends ChangeNotifier {
 
   Future<void> load() async {
     final prefs = await SharedPreferences.getInstance();
-    _pro = prefs.getBool('pro') ?? false;
     _phone = prefs.getString('phone') ?? '';
     _avatarUrl = prefs.getString('avatar_url') ?? '';
-    final proUntil = prefs.getString('pro_until');
-    _proUntil = proUntil == null ? null : DateTime.tryParse(proUntil);
-    if (_pro && _proUntil == null) {
-      final now = DateTime.now();
-      _proUntil = DateTime(now.year + 1, now.month, now.day);
-      await prefs.setString('pro_until', _proUntil!.toIso8601String());
-    }
-
     final pending = prefs.getString('pending_route');
     _pendingRoute = isAllowedPendingRoute(pending) ? pending : null;
     _guest = prefs.getBool('guest_mode') ?? false;
@@ -420,22 +407,6 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setPro(bool value) async {
-    _pro = value;
-    if (value && _proUntil == null) {
-      final now = DateTime.now();
-      _proUntil = DateTime(now.year + 1, now.month, now.day);
-    }
-    notifyListeners();
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool('pro', value);
-    if (_proUntil == null) {
-      await prefs.remove('pro_until');
-    } else {
-      await prefs.setString('pro_until', _proUntil!.toIso8601String());
-    }
-  }
-
   Future<void> setUserName(String name) async {
     final trimmed = name.trim();
     if (trimmed.isEmpty) return;
@@ -514,8 +485,6 @@ class AppState extends ChangeNotifier {
     }
     _guest = false;
     _pendingRoute = null;
-    _pro = false;
-    _proUntil = null;
     _phone = '';
     notifyListeners();
   }

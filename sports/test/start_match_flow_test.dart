@@ -189,9 +189,25 @@ void main() {
     await t.pump();
     expect(typed('overs-per-bowler'), '4');
     expect(find.text('(1-6)'), findsOneWidget);
+    // Three digits. Above fifty overs the scorer says it for the bowlers.
+    await t.enterText(field('overs'), '120');
+    await t.pump();
+    expect(typed('overs'), '120');
+    expect(typed('overs-per-bowler'), '');
+    expect(find.text('Overs per bowler*'), findsOneWidget);
+    await tap(t, 'Next (toss)');
+    expect(find.text('Enter overs per bowler'), findsOneWidget);
+    await t.enterText(field('overs-per-bowler'), '300');
+    await t.pump();
+    expect(typed('overs-per-bowler'), '120', reason: 'not more than all');
+    await t.enterText(field('overs-per-bowler'), '30');
+    await t.enterText(field('overs'), '100');
+    await t.pump();
+    expect(typed('overs-per-bowler'), '30', reason: 'typed by hand');
     await t.enterText(field('overs'), '5');
     await t.pump();
     expect(typed('overs-per-bowler'), '2');
+    expect(find.text('Overlay theme'), findsNothing);
     await tap(t, 'CEMENT');
 
     // Seven against six: asked every time.

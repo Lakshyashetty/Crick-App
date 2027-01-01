@@ -13,6 +13,9 @@ class PowerPlayScreen extends StatefulWidget {
   final int overs;
   final List<List<int>> chosen;
 
+  /// A powerplay lies in the first overs, however long the match is.
+  static const _last = 100;
+
   /// The usual choice: the first overs of the innings.
   static List<List<int>> usual(int overs) => [
     [for (var i = 1; i <= powerPlayFor(overs); i++) i],
@@ -78,7 +81,11 @@ class _PowerPlayScreenState extends State<PowerPlayScreen> {
               spacing: 9,
               runSpacing: 9,
               children: [
-                for (var over = 1; over <= widget.overs; over++)
+                for (
+                  var over = 1;
+                  over <= widget.overs && over <= PowerPlayScreen._last;
+                  over++
+                )
                   _OverCircle(
                     key: Key('pp-${i + 1}-$over'),
                     over: over,

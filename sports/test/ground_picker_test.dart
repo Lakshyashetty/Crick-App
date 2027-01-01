@@ -2,7 +2,6 @@ import 'package:actiscore/data/repository.dart';
 import 'package:actiscore/data/v1_api.dart';
 import 'package:actiscore/state/app_state.dart';
 import 'package:actiscore/ui/ground_picker_screen.dart';
-import 'package:actiscore/ui/pro_screen.dart';
 import 'package:actiscore/ui/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -104,32 +103,5 @@ void main() {
     await tester.pumpAndSettle();
     expect(picked?.name, 'sec 9');
     expect(api.added, ['sec 9, Mumbai']);
-  });
-
-  testWidgets('PRO screen shows privileges and says PRO is coming soon', (tester) async {
-    final state = AppState(CricketRepository());
-    await tester.pumpWidget(
-      AppScope(
-        state: state,
-        child: MaterialApp(theme: AppTheme.build(), home: const ProScreen()),
-      ),
-    );
-    await tester.pump();
-    expect(find.text('PRO'), findsOneWidget);
-    expect(find.text('Advanced Player Insights'), findsOneWidget);
-    expect(find.textContaining('Demo'), findsNothing);
-    await tester.tap(find.text('Coming soon'));
-    await tester.pumpAndSettle();
-    expect(find.text('ActiScore PRO is coming soon'), findsOneWidget);
-    expect(state.isPro, isFalse, reason: 'nothing is unlocked');
-    await tester.tap(find.text('Got it'));
-    await tester.pumpAndSettle();
-
-    // Debug builds (flutter run / flutter test) can still unlock for testing.
-    await tester.tap(find.text('Unlock PRO for testing (debug build only)'));
-    await tester.pumpAndSettle();
-    expect(state.isPro, isTrue);
-    expect(find.text('You are a PRO member'), findsOneWidget);
-    expect(find.text('Great'), findsOneWidget);
   });
 }

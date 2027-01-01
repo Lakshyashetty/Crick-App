@@ -3,7 +3,6 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../data/match_details.dart';
-import 'cricket_art.dart';
 import 'flow_widgets.dart';
 import 'start_match_shared.dart';
 import 'theme.dart';
@@ -64,11 +63,15 @@ class _ShotAreaSheetState extends State<ShotAreaSheet> {
   late bool _wheelRuns = widget.wheelRuns;
   String? _stroke;
 
-  void _choose(ShotArea? area) => Navigator.pop<ShotChoice>(context, (
-    area: area,
-    stroke: _stroke,
-    wheelRuns: _wheelRuns,
-  ));
+  void _choose(ShotArea? area) {
+    // "Skip" while the ball still runs: the sheet has its answer already.
+    if (ModalRoute.isCurrentOf(context) == false) return;
+    Navigator.pop<ShotChoice>(context, (
+      area: area,
+      stroke: _stroke,
+      wheelRuns: _wheelRuns,
+    ));
+  }
 
   @override
   Widget build(BuildContext context) => SingleChildScrollView(
@@ -164,8 +167,32 @@ class WagonWheel extends StatefulWidget {
   State<WagonWheel> createState() => _WagonWheelState();
 }
 
-class _WagonWheelState extends State<WagonWheel> {
+class _WagonWheelState extends State<WagonWheel>
+    with SingleTickerProviderStateMixin {
   ShotArea? _pressed;
+
+  /// Where the finger was: the ball runs there before the area is answered.
+  Offset? _to;
+  late final _run = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 320),
+  );
+
+  @override
+  void dispose() {
+    _run.dispose();
+    super.dispose();
+  }
+
+  Future<void> _hit(ShotArea area, Offset to) async {
+    if (_to != null) return;
+    setState(() {
+      _pressed = area;
+      _to = to;
+    });
+    if (!MediaQuery.disableAnimationsOf(context)) await _run.forward();
+    if (mounted) widget.onChosen(area);
+  }
 
   @override
   Widget build(BuildContext context) => AspectRatio(
@@ -177,11 +204,17 @@ class _WagonWheelState extends State<WagonWheel> {
             WagonWheel.areaAt(point, side, leftHanded: widget.leftHanded);
         return GestureDetector(
           key: const Key('wagon-wheel'),
-          onTapDown: (tap) => setState(() => _pressed = at(tap.localPosition)),
-          onTapCancel: () => setState(() => _pressed = null),
+          onTapDown: (tap) {
+            if (_to == null) {
+              setState(() => _pressed = at(tap.localPosition));
+            }
+          },
+          onTapCancel: () {
+            if (_to == null) setState(() => _pressed = null);
+          },
           onTapUp: (tap) {
             final area = at(tap.localPosition);
-            if (area != null) widget.onChosen(area);
+            if (area != null) _hit(area, tap.localPosition);
           },
           child: Stack(
             fit: StackFit.expand,
@@ -192,15 +225,16 @@ class _WagonWheelState extends State<WagonWheel> {
                   pressed: _pressed,
                 ),
               ),
+              if (_to != null)
+                CustomPaint(painter: _ShotPainter(_to!, _run)),
               Align(
                 alignment: const Alignment(0, 0.02),
                 child: Transform.flip(
                   flipX: widget.leftHanded,
-                  child: CricketPicture(
-                    CricketArt.bat,
+                  child: FlowMatchIcon(
+                    'toss_bat',
                     size: side * 0.085,
-                    ink: const Color(0xFF1B1B1B),
-                    accent: const Color(0xFF1B1B1B),
+                    color: const Color(0xFF1B1B1B),
                   ),
                 ),
               ),
@@ -210,6 +244,36 @@ class _WagonWheelState extends State<WagonWheel> {
       },
     ),
   );
+}
+
+/// The line the ball takes from the batter.
+class _ShotPainter extends CustomPainter {
+  _ShotPainter(this.to, this.run) : super(repaint: run);
+
+  final Offset to;
+  final Animation<double> run;
+
+  @override
+  bool shouldRepaint(_ShotPainter old) => old.to != to;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final from = size.center(Offset.zero);
+    final ball = Offset.lerp(
+      from,
+      to,
+      Curves.easeOut.transform((run.value * 1.4).clamp(0, 1)),
+    )!;
+    canvas.drawLine(
+      from,
+      ball,
+      Paint()
+        ..color = Colors.white
+        ..strokeWidth = 2.2
+        ..strokeCap = StrokeCap.round,
+    );
+    canvas.drawCircle(ball, 5, Paint()..color = const Color(0xFFE5383B));
+  }
 }
 
 class _FieldPainter extends CustomPainter {
@@ -258,7 +322,7 @@ class _FieldPainter extends CustomPainter {
         -math.pi / 2 + at * math.pi / 4,
         math.pi / 4,
         true,
-        Paint()..color = Colors.white.withValues(alpha: 0.28),
+        Paint()..color = Colors.black.withValues(alpha: 0.34),
       );
     }
     canvas.restore();
@@ -316,7 +380,7 @@ class _FieldPainter extends CustomPainter {
       ),
       textAlign: TextAlign.center,
       textDirection: TextDirection.ltr,
-      maxLines: 2,
+      maxLines: 3,
     )..layout(maxWidth: width);
     painter.paint(canvas, at - Offset(painter.width / 2, painter.height / 2));
     painter.dispose();

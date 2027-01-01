@@ -8,6 +8,7 @@ import '../data/friendly_error.dart';
 import '../data/highlight_api.dart';
 import '../data/match_details.dart';
 import '../data/models.dart';
+import '../data/phone_battery.dart';
 import '../data/scoring_lock.dart';
 import '../data/scoring_results.dart';
 import '../data/shared_link.dart';
@@ -127,6 +128,35 @@ class _ScoringScreenState extends State<ScoringScreen> {
     super.dispose();
   }
 
+  /* ------------------------------------------------- the battery */
+
+  /// Percent that are left, while that is little and nothing charges it.
+  int? _battery;
+  bool _batteryTold = false;
+
+  Future<void> _lookAtBattery() async {
+    final left = await batteryLeft();
+    if (!mounted) return;
+    final low = left != null && left <= 20 ? left : null;
+    if (low != _battery) setState(() => _battery = low);
+    if (low == null || _batteryTold) return;
+    _batteryTold = true;
+    await _tellBattery();
+  }
+
+  Future<void> _tellBattery() async {
+    final change = await flowAsk(
+      context,
+      title: 'Phone battery is low',
+      text:
+          'Only **$_battery%** is left on this phone. Would you like to change '
+          'the scorer? You can also connect a charger.',
+      no: 'Not now',
+      yes: 'Change scorer',
+    );
+    if (change && mounted) await _changeScorer();
+  }
+
   /* ------------------------------------------------- may this phone score? */
 
   /// Asks the server for this match; only one phone scores at a time.
@@ -183,6 +213,7 @@ class _ScoringScreenState extends State<ScoringScreen> {
       _opened = true;
       _followScore();
     });
+    unawaited(_lookAtBattery());
   }
 
   void _leaveTo(Widget page) {
@@ -469,6 +500,7 @@ class _ScoringScreenState extends State<ScoringScreen> {
   Future<void> _nextBowler() async {
     final id = await _chooseBowler('Select next bowler');
     if (id != null && mounted) setState(() => _bowlerId = id);
+    unawaited(_lookAtBattery());
   }
 
   /// A tap on the bowler: the next over, or the wrong one was chosen.
@@ -623,7 +655,9 @@ class _ScoringScreenState extends State<ScoringScreen> {
           context,
           title: 'Runs scored by running',
           note: '*4 and 6 will not be considered boundaries.',
-          check: (runs) => runs > 20 ? 'That is more than 20 runs' : null,
+          check: (runs) => runs > mostRunsOfABall
+              ? 'That is more than $mostRunsOfABall runs'
+              : null,
         );
         return runs == null ? null : BallInput.runs(runs, ran: true);
       case PadKey.wide || PadKey.noBall:
@@ -1042,6 +1076,7 @@ class _ScoringScreenState extends State<ScoringScreen> {
       context,
       controller: c,
       client: AppScope.of(context).repository.client,
+      scorer: AppScope.of(context).userName,
     );
     if (!mounted) return;
     switch (change) {
@@ -1495,12 +1530,15 @@ class _ScoringScreenState extends State<ScoringScreen> {
         onRules: () => unawaited(_openRules()),
         onLeave: _leave,
         onAddPlayers: _addPlayers,
-        onStart: (striker, nonStriker, bowler) => setState(() {
-          _strikerId = striker;
-          _nonStrikerId = nonStriker;
-          _bowlerId = bowler;
-          _opened = true;
-        }),
+        onStart: (striker, nonStriker, bowler) {
+          setState(() {
+            _strikerId = striker;
+            _nonStrikerId = nonStriker;
+            _bowlerId = bowler;
+            _opened = true;
+          });
+          unawaited(_lookAtBattery());
+        },
       );
     }
     return _scoringPage(c, s);
@@ -1560,9 +1598,11 @@ class _ScoringScreenState extends State<ScoringScreen> {
                       if (ball.display.isNotEmpty) ball,
                   ],
                   side: _side,
-                  onSide: betweenOvers && _bowlerId != null && !s.isComplete
+                  onSide: _bowlerId != null && !s.isComplete
                       ? (side) => setState(() => _sides[_bowlerId!] = side)
                       : null,
+                  askSide: betweenOvers && _side == null,
+                  onLowBattery: _battery == null ? null : _tellBattery,
                   chips: _chips(s),
                   notice: _notice(),
                   onBack: _back,

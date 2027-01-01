@@ -21,6 +21,10 @@ Color get flowLine => _look.hairline;
 Color get flowMuted => _look.muted;
 Color get flowText => _look.text;
 
+/// The drawings of the match: in the chosen colour on dark pages, and dark, as
+/// they were drawn, on light ones.
+Color get flowIconInk => _look.isDark ? _look.neon : _look.text;
+
 enum TeamSlot { a, b }
 
 enum MatchFormat {
@@ -89,8 +93,6 @@ class StartMatchDraft {
 
   String city = '';
   String ground = '';
-  String overlaySlug = '';
-  String overlayName = '';
   DateTime scheduledAt = _defaultSchedule();
   MatchFormat format = MatchFormat.limitedOvers;
 

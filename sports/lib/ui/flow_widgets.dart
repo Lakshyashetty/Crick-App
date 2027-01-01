@@ -235,10 +235,14 @@ class FlowIconCard extends StatelessWidget {
     required this.selected,
     required this.onTap,
     this.width = 100,
+    this.picture,
   });
 
   final String label;
   final IconData icon;
+
+  /// A drawing in place of [icon].
+  final Widget? picture;
   final bool selected;
   final VoidCallback onTap;
   final double width;
@@ -268,7 +272,14 @@ class FlowIconCard extends StatelessWidget {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(icon, size: 30, color: selected ? flowTeal : flowText),
+            SizedBox(
+              height: 30,
+              child: Center(
+                child:
+                    picture ??
+                    Icon(icon, size: 30, color: selected ? flowTeal : flowText),
+              ),
+            ),
             const SizedBox(height: 10),
             Text(
               label,
@@ -299,8 +310,10 @@ Future<T?> showFlowSheet<T>(
   isDismissible: dismissible,
   useSafeArea: true,
   backgroundColor: flowBg,
-  shape: const RoundedRectangleBorder(
-    borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+  // The line sets it apart from a dark page.
+  shape: RoundedRectangleBorder(
+    side: BorderSide(color: flowLine),
+    borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
   ),
   clipBehavior: Clip.antiAlias,
   builder: (sheetContext) => FlowTheme(
@@ -926,16 +939,18 @@ class FlowSmallPrint extends StatelessWidget {
 class FlowMatchIcon extends StatelessWidget {
   const FlowMatchIcon(this.name, {super.key, required this.size, this.color});
 
-  /// The file without its ending: umpires, select_striker.
+  /// The file without its ending: umpires, select_striker, out/bowled.
   final String name;
   final double size;
 
   /// For a drawing of lines only.
   final Color? color;
 
+  String get _file => name.contains('/') ? name : 'icons/$name';
+
   @override
   Widget build(BuildContext context) => Image.asset(
-    'assets/match/icons/$name.webp',
+    'assets/match/$_file.webp',
     width: size,
     height: size,
     color: color,
@@ -944,28 +959,41 @@ class FlowMatchIcon extends StatelessWidget {
   );
 }
 
-/// A drawing in black and white that fills a card. Its paper is light in the
-/// Dark look as well: the black parts would be lost otherwise.
+/// A drawing in black and white that fills a card: black on light paper, and
+/// in the Dark look in the chosen colour on dark paper.
 class FlowDrawing extends StatelessWidget {
   const FlowDrawing(this.name, {super.key});
 
   final String name;
 
-  static const paper = Color(0xFFEDEFF2);
+  static Color get paper => Appearance.palette.isDark
+      ? const Color(0xFF24282D)
+      : const Color(0xFFEDEFF2);
+
+  /// The drawing itself. What is white on it becomes the dark paper, and what
+  /// is black becomes [flowIconInk].
+  static Widget ink(String name, double size) {
+    final icon = FlowMatchIcon(name, size: size);
+    if (!Appearance.palette.isDark) return icon;
+    final ink = flowIconInk;
+    return ColorFiltered(
+      colorFilter: ColorFilter.matrix([
+        paper.r - ink.r, 0, 0, 0, 255 * ink.r, //
+        0, paper.g - ink.g, 0, 0, 255 * ink.g, //
+        0, 0, paper.b - ink.b, 0, 255 * ink.b, //
+        0, 0, 0, 1, 0,
+      ]),
+      child: icon,
+    );
+  }
 
   @override
-  Widget build(BuildContext context) => DecoratedBox(
-    decoration: const BoxDecoration(
-      gradient: LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: [Color(0xFFF6F7F9), Color(0xFFDDE1E6)],
-      ),
-    ),
+  Widget build(BuildContext context) => ColoredBox(
+    color: paper,
     child: Padding(
       padding: const EdgeInsets.all(13),
       child: LayoutBuilder(
-        builder: (_, box) => FlowMatchIcon(name, size: box.biggest.shortestSide),
+        builder: (_, box) => Center(child: ink(name, box.biggest.shortestSide)),
       ),
     ),
   );
@@ -1008,7 +1036,7 @@ class FlowIconDisc extends StatelessWidget {
           width: chosen ? 1.6 : 0.8,
         ),
       ),
-      child: FlowMatchIcon(name, size: size * 0.58, color: flowText),
+      child: FlowMatchIcon(name, size: size * 0.58, color: flowIconInk),
     );
   }
 }

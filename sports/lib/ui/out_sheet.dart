@@ -3,49 +3,51 @@ import 'package:flutter/material.dart';
 import '../data/match_details.dart';
 import '../data/models.dart';
 import '../domain/ball_input.dart';
-import 'cricket_art.dart';
 import 'flow_widgets.dart';
 import 'player_picker_screen.dart';
 import 'start_match_shared.dart';
+import 'theme.dart';
 
 /// Every way a batter can go, in the order they are shown.
 enum OutKind {
-  bowled('Bowled', CricketArt.bowled, WicketType.bowled),
-  caught('Caught', CricketArt.caught, WicketType.caught),
+  bowled('Bowled', 'bowled', WicketType.bowled),
+  caught('Caught', 'caught', WicketType.caught),
   caughtBehind(
     'Caught Behind',
-    CricketArt.caughtBehind,
+    'caught_behind',
     WicketType.caught,
     how: 'behind',
   ),
-  caughtBowled('Caught & Bowled', CricketArt.caughtBowled, WicketType.caught),
-  runOut('Run Out', CricketArt.runOut, WicketType.runOut),
-  lbw('LBW', CricketArt.lbw, WicketType.lbw),
-  stumped('Stumped', CricketArt.stumped, WicketType.stumped),
-  retiredHurt('Retired Hurt', CricketArt.retiredHurt, WicketType.retiredHurt),
+  caughtBowled('Caught & Bowled', 'caught_and_bowled', WicketType.caught),
+  runOut('Run Out', 'run_out', WicketType.runOut),
+  lbw('LBW', 'lbw', WicketType.lbw),
+  stumped('Stumped', 'stumped', WicketType.stumped),
+  retiredHurt('Retired Hurt', 'retired_hurt', WicketType.retiredHurt),
   // After "Show More".
   mankaded(
     'Run Out (Mankaded)',
-    CricketArt.mankaded,
+    'run_out_mankaded',
     WicketType.runOut,
     how: 'mankad',
   ),
-  hitWicket('Hit Wicket', CricketArt.hitWicket, WicketType.hitWicket),
-  absent('Absent', CricketArt.absent, WicketType.absent),
-  retiredOut('Retired Out', CricketArt.retiredOut, WicketType.retiredOut),
-  hitTwice('Hit the Ball Twice', CricketArt.hitTwice, WicketType.hitBallTwice),
+  hitWicket('Hit Wicket', 'hit_wicket', WicketType.hitWicket),
+  absent('Absent', 'absent', WicketType.absent),
+  retiredOut('Retired Out', 'retired_out', WicketType.retiredOut),
+  hitTwice('Hit the Ball Twice', 'hit_the_ball_twice', WicketType.hitBallTwice),
   obstructing(
     'Obstr. the Field',
-    CricketArt.obstructing,
+    'obstructing_the_field',
     WicketType.obstructing,
   ),
-  timedOut('Timed Out', CricketArt.timedOut, WicketType.timedOut),
-  retired('Retired', CricketArt.retired, WicketType.retired);
+  timedOut('Timed Out', 'timed_out', WicketType.timedOut),
+  retired('Retired', 'retired', WicketType.retired);
 
-  const OutKind(this.label, this.art, this.type, {this.how});
+  const OutKind(this.label, this.icon, this.type, {this.how});
 
   final String label;
-  final CricketArt art;
+
+  /// The file of its picture.
+  final String icon;
   final WicketType type;
   final String? how;
 
@@ -111,8 +113,8 @@ class _OutKindSheetState extends State<_OutKindSheet> {
                               ),
                               child: Column(
                                 children: [
-                                  CricketMedallion(
-                                    kind.art,
+                                  _OutDisc(
+                                    kind.icon,
                                     size: (box.maxWidth / 4 - 20).clamp(40, 74),
                                   ),
                                   const SizedBox(height: 7),
@@ -151,6 +153,32 @@ class _OutKindSheetState extends State<_OutKindSheet> {
       ),
     ),
   );
+}
+
+/// A way out in a round field, in the colour of [flowIconInk].
+class _OutDisc extends StatelessWidget {
+  const _OutDisc(this.icon, {required this.size});
+
+  final String icon;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Appearance.palette.isDark;
+    return Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: dark ? const Color(0xFF26292D) : const Color(0xFFF0F2F5),
+        border: Border.all(
+          color: dark ? const Color(0xFF3B4046) : const Color(0xFFD3D7DD),
+        ),
+      ),
+      child: FlowMatchIcon('out/$icon', size: size * 0.74, color: flowIconInk),
+    );
+  }
 }
 
 /// Somebody at the crease, with what they have made so far.
@@ -368,7 +396,7 @@ class _OutDetailsPageState extends State<_OutDetailsPage> {
   Widget _card({
     required Key key,
     required String empty,
-    required CricketArt art,
+    required String art,
     required String? id,
     required String caption,
     required VoidCallback onTap,
@@ -382,12 +410,7 @@ class _OutDetailsPageState extends State<_OutDetailsPage> {
             child: Padding(
               padding: const EdgeInsets.all(14),
               child: FittedBox(
-                child: CricketPicture(
-                  art,
-                  size: 100,
-                  ink: flowText,
-                  accent: flowTeal,
-                ),
+                child: FlowMatchIcon(art, size: 100, color: flowIconInk),
               ),
             ),
           )
@@ -449,7 +472,7 @@ class _OutDetailsPageState extends State<_OutDetailsPage> {
                   child: _card(
                     key: const Key('absent'),
                     empty: 'Select batter',
-                    art: CricketArt.striker,
+                    art: 'toss_bat',
                     id: _batter,
                     caption: 'Batter',
                     onTap: _pickAbsent,
@@ -467,7 +490,7 @@ class _OutDetailsPageState extends State<_OutDetailsPage> {
                       ? _card(
                           key: const Key('keeper'),
                           empty: 'Select keeper',
-                          art: CricketArt.caughtBehind,
+                          art: 'out/caught_behind',
                           id: _keeper,
                           caption: 'Tap to change',
                           onTap: _pickKeeper,
@@ -475,7 +498,7 @@ class _OutDetailsPageState extends State<_OutDetailsPage> {
                       : _card(
                           key: const Key('fielder'),
                           empty: 'Select fielder',
-                          art: CricketArt.caught,
+                          art: 'out/caught',
                           id: _fielder,
                           caption: 'Fielder',
                           onTap: _pickFielder,

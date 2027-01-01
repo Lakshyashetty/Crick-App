@@ -4,6 +4,7 @@ import { sideDb } from '../sideDb.js';
 import { createAccountStore } from './accountStore.js';
 import { createCommunityStore } from './communityStore.js';
 import { createSocialStore } from './socialStore.js';
+import { createStoryStore } from './storyStore.js';
 import { createTeamStore } from './teamStore.js';
 
 /**
@@ -198,6 +199,7 @@ export function createPgStore(db = { q, one, many }) {
     ...createSocialStore(sideDb),
     ...createCommunityStore(sideDb),
     ...createTeamStore(sideDb),
+    ...createStoryStore(sideDb),
     ...createAccountStore({ pool }),
 
     async ping() {
@@ -2666,19 +2668,35 @@ export function createPgStore(db = { q, one, many }) {
       ),
 
     /* ------------------------------------------- Phase 10: community/store */
-    listPosts: ({ kind = null, limit = 20 } = {}) =>
+    /** Newest first; a "Looking for" post goes away when its day is over. */
+    listPosts: ({ kind = null, tag = null, cityKeys = [], offset = 0, limit = 20, at = Date.now() } = {}) =>
       many(
-        `SELECT p.*, (SELECT COUNT(*)::int FROM post_comments c WHERE c.post_id = p.id AND c.hidden = 0) AS comment_count
-           FROM posts p
+        `SELECT p.*, u.avatar_url, u.username,
+                (SELECT COUNT(*)::int FROM post_comments c WHERE c.post_id = p.id AND c.hidden = 0) AS comment_count
+           FROM posts p LEFT JOIN users u ON u.id = p.user_id
           WHERE p.hidden = 0 AND ($2::text IS NULL OR p.kind = $2)
-          ORDER BY p.created_at DESC, p.id DESC LIMIT $1`,
-        [limit, kind],
+            AND ($3::text IS NULL OR p.tag = $3)
+            AND (cardinality($4::text[]) = 0 OR p.city_key = ANY($4))
+            AND (p.open_until IS NULL OR p.open_until >= $5)
+            AND (p.user_id IS NULL OR (u.deleted_at IS NULL AND u.suspended_at IS NULL))
+          ORDER BY p.created_at DESC, p.id DESC OFFSET $6 LIMIT $1`,
+        [limit, kind, tag, cityKeys, at, offset],
       ),
+    countOpenPosts: async (userId, at) =>
+      (await one(
+        `SELECT COUNT(*)::int AS n FROM posts
+          WHERE user_id = $1 AND kind = 'looking' AND hidden = 0 AND open_until >= $2`,
+        [userId, at],
+      ))?.n ?? 0,
     insertPost: (row) =>
       one(
-        `INSERT INTO posts (id, kind, author, title, body, tag, likes, hidden, user_id, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,0,0,$7,$8,$8) RETURNING *`,
-        [row.id, row.kind || 'community', row.author, row.title, row.body, row.tag ?? null, row.user_id ?? null, row.created_at],
+        `INSERT INTO posts (id, kind, author, title, body, tag, likes, hidden, user_id, created_at, updated_at,
+                            details, city, city_key, contact, open_until)
+         VALUES ($1,$2,$3,$4,$5,$6,0,0,$7,$8,$8,$9::jsonb,$10,$11,$12,$13) RETURNING *`,
+        [
+          row.id, row.kind || 'community', row.author, row.title, row.body, row.tag ?? null, row.user_id ?? null, row.created_at,
+          JSON.stringify(row.details || {}), row.city || '', row.city_key || '', row.contact || 'message', row.open_until ?? null,
+        ],
       ),
     getPost: (id) => one('SELECT * FROM posts WHERE id = $1', [id]),
     hidePost: (id, hiddenBy, timestamp) =>
